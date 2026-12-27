@@ -46,7 +46,7 @@ cd dashboard
 "$MIO" b --release --catcat  # 仅编译 CATCAT 屏端固件
 ```
 
-`src/model.rs` 保存状态，`src/view.rs` 为桌面和 CATCAT 共用的 284×240 界面，按 4 行一批渲染 RGB565。生成的 `runtime/crates/` 包含 `ravomio-ui`（`no_std` 绘制和控件）、`ravomio-hal`（硬件接口）和 `ravomio-host`（桌面窗口与 Linux framebuffer）。桌面预览由 `preview/` 接入窗口，固件不依赖窗口系统。`Reset` 重置应用，`Reset clock` 同时重置并暂停模拟时钟。
+`src/model.rs` 保存状态，`src/view.rs` 为桌面和 CATCAT 共用的 284×240 界面，按 4 行一批渲染 RGB565。生成的 `runtime/crates/` 包含 `ravomio-ui`（`no_std` 绘制和控件）、`ravomio-hal`（硬件接口与 `runtime` 防卡顿调度原语）和 `ravomio-host`（桌面窗口与 Linux framebuffer）。桌面预览由 `preview/` 接入窗口，固件不依赖窗口系统。`Reset` 重置应用，`Reset clock` 同时重置并暂停模拟时钟。关于 Flash 去抖延迟落盘、非阻塞背光渐变与活跃/空闲双档调度，见 [docs/runtime-60fps.md](docs/runtime-60fps.md)。
 
 普通构建只输出串口。仅在确认 CATCAT 接线后使用 `mio run --release --catcat`（会覆盖设备）。ST7789 284×240，SPI Mode 3，GPIO7/6/4 为 SCK/MOSI/DC，GPIO8 低电平点亮背光，GPIO1/5 对应 Advance/Reset。驱动已经交叉链接，实际显示和按钮仍待实板验证。这是共享 UI 示例，不是 CATCAT 完整应用移植。
 

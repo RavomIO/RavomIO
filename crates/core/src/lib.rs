@@ -256,7 +256,7 @@ fn write_scaffold_files(dir: &Path, name: &str, config: String, ui: bool) -> Res
     let mut manifest = include_str!("../template/manifest.toml").replace("@name@", name);
     if ui {
         manifest
-            .push_str("exclude = [\"runtime\"]\n\n[dependencies.ravomio-ui]\npath = \"runtime/crates/ui\"\n\n[dependencies.embedded-hal]\nversion = \"1\"\noptional = true\n\n[features]\ncatcat = [\"dep:embedded-hal\"]\n");
+            .push_str("exclude = [\"runtime\"]\n\n[dependencies.ravomio-ui]\npath = \"runtime/crates/ui\"\n\n[dependencies.ravomio-hal]\npath = \"runtime/crates/hal\"\n\n[dependencies.embedded-hal]\nversion = \"1\"\noptional = true\n\n[features]\ncatcat = [\"dep:embedded-hal\"]\n");
     }
     let mut files: Vec<(&str, String)> = vec![
         ("mio.toml", config),
@@ -389,5 +389,34 @@ strip_buffer_bytes = 9088
             strip_buffer_bytes: 64 * 1024,
         };
         assert!(cfg.validate(Some(&custom_caps)).is_ok());
+    }
+
+    #[test]
+    fn ui_scaffold_includes_anti_jank_runtime_template() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("demo_ui");
+        scaffold(&project_dir, BOARD.into(), false, true).unwrap();
+
+        assert!(
+            project_dir
+                .join("runtime/crates/hal/src/runtime.rs")
+                .is_file(),
+            "embedded runtime must include ravomio-hal runtime.rs"
+        );
+
+        let manifest = fs::read_to_string(project_dir.join("Cargo.toml")).unwrap();
+        assert!(manifest.contains("[dependencies.ravomio-hal]"));
+        assert!(manifest.contains("path = \"runtime/crates/hal\""));
+
+        let main_rs = fs::read_to_string(project_dir.join("src/main.rs")).unwrap();
+        assert!(main_rs.contains("DeferredPersist"));
+        assert!(main_rs.contains("FramePacer"));
+        assert!(main_rs.contains("避坑检查清单"));
+
+        let catcat_rs = fs::read_to_string(project_dir.join("src/catcat.rs")).unwrap();
+        assert!(catcat_rs.contains("DeferredPersist"));
+        assert!(catcat_rs.contains("PwmFadeState"));
+        assert!(catcat_rs.contains("FramePacer"));
+        assert!(catcat_rs.contains("避坑检查清单"));
     }
 }
