@@ -41,8 +41,9 @@ pub use font::{
 };
 pub use icon::{draw_icon, draw_icon_rotated};
 pub use motion::{
-    AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, Easing, FixedEasing,
-    FixedTransition, Glide, Motion, RasterFade, Transition,
+    AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
+    DiffCrossfade, DirectionalWipe, Easing, FixedEasing, FixedTransition, Glide, Motion,
+    RasterFade, Transition, WipeDirection, WipeStep, apply_soft_leading_edge,
 };
 pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
