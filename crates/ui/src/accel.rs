@@ -221,15 +221,37 @@ impl<P: Pixel, A: HwAccel2d<P>> Canvas for AcceleratedStripBuffer<'_, P, A> {
         packed: &[u8],
         fg: Color,
     ) {
+        self.blend_alpha_mask_clipped(pos, width, height, bpp, packed, fg, self.strip.rect());
+    }
+
+    fn blend_alpha_mask_clipped(
+        &mut self,
+        pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+        packed: &[u8],
+        fg: Color,
+        clip: IRect,
+    ) {
         if width == 0 || height == 0 {
             return;
         }
+        let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
+            return;
+        };
         let sr = self.strip.rect();
-        let target = IRect::new(pos.0, pos.1, width as i32, height as i32).intersect(sr);
+        let eff_clip = sr.intersect(clip);
+        let target = IRect::new(pos.0, pos.1, w, h).intersect(eff_clip);
         if target.is_empty() {
             return;
         }
-        let clip_local = IRect::new(0, 0, sr.width(), sr.height());
+        let clip_local = IRect::new(
+            eff_clip.x0 - sr.x0,
+            eff_clip.y0 - sr.y0,
+            eff_clip.width(),
+            eff_clip.height(),
+        );
         let local_pos = (pos.0 - sr.x0, pos.1 - sr.y0);
         let stride = sr.width() as usize;
 
@@ -250,7 +272,7 @@ impl<P: Pixel, A: HwAccel2d<P>> Canvas for AcceleratedStripBuffer<'_, P, A> {
         } else {
             self.stats.cpu_fallbacks += 1;
             self.strip
-                .blend_alpha_mask(pos, width, height, bpp, packed, fg);
+                .blend_alpha_mask_clipped(pos, width, height, bpp, packed, fg, eff_clip);
         }
     }
 }
@@ -526,4 +548,62 @@ where
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pixel::Rgb565;
+    use crate::surface::ClippedCanvas;
+
+    #[test]
+    fn accelerated_strip_buffer_forwards_clipped_alpha_mask() {
+        let mask_4bpp = [0x0f, 0x8c, 0xf4, 0x3a, 0xe7, 0x51, 0x9b, 0x26, 0xdf, 0x40];
+        let mask_1bpp = [0b1011_0101, 0b0110_1010, 0b1100_0011];
+        let strip_rect = IRect::new(4, 6, 12, 8);
+        let sub_clip = IRect::new(6, 7, 7, 5);
+        let fg = Color::rgb(0x40, 0xc0, 0xf0);
+        let bg = Rgb565(0x2104);
+
+        // 4-bpp hits HW alpha blend with properly clipped local rect.
+        let mut hw_buf = [bg; 96];
+        let mut ref_buf = [bg; 96];
+        let mut accel = ChromArt2dSim::new(0);
+        {
+            let mut canvas =
+                AcceleratedStripBuffer::new(strip_rect, &mut hw_buf, &mut accel).unwrap();
+            {
+                let mut clipped = ClippedCanvas::new(&mut canvas, sub_clip);
+                clipped.blend_alpha_mask((5, 6), 5, 4, 4, &mask_4bpp, fg);
+            }
+            assert_eq!(canvas.stats().hw_alpha_blends, 1);
+            assert_eq!(canvas.stats().cpu_fallbacks, 0);
+        }
+        {
+            let mut strip = StripBuffer::new(strip_rect, &mut ref_buf).unwrap();
+            let mut clipped = ClippedCanvas::new(&mut strip, sub_clip);
+            clipped.blend_alpha_mask((5, 6), 5, 4, 4, &mask_4bpp, fg);
+        }
+        assert_eq!(hw_buf, ref_buf);
+
+        // 1-bpp falls back cleanly to StripBuffer::blend_alpha_mask_clipped and matches bit-for-bit.
+        let mut hw_1bpp = [bg; 96];
+        let mut ref_1bpp = [bg; 96];
+        {
+            let mut canvas =
+                AcceleratedStripBuffer::new(strip_rect, &mut hw_1bpp, &mut accel).unwrap();
+            {
+                let mut clipped = ClippedCanvas::new(&mut canvas, sub_clip);
+                clipped.blend_alpha_mask((5, 6), 5, 4, 1, &mask_1bpp, fg);
+            }
+            assert_eq!(canvas.stats().hw_alpha_blends, 0);
+            assert_eq!(canvas.stats().cpu_fallbacks, 1);
+        }
+        {
+            let mut strip = StripBuffer::new(strip_rect, &mut ref_1bpp).unwrap();
+            let mut clipped = ClippedCanvas::new(&mut strip, sub_clip);
+            clipped.blend_alpha_mask((5, 6), 5, 4, 1, &mask_1bpp, fg);
+        }
+        assert_eq!(hw_1bpp, ref_1bpp);
+    }
 }

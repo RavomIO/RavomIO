@@ -43,7 +43,22 @@ impl<C: Canvas + ?Sized> Canvas for DynCanvasWrap<'_, C> {
         packed: &[u8],
         fg: Color,
     ) {
-        self.0.blend_alpha_mask(pos, width, height, bpp, packed, fg);
+        self.0
+            .blend_alpha_mask(pos, width, height, bpp, packed, fg);
+    }
+    #[inline]
+    fn blend_alpha_mask_clipped(
+        &mut self,
+        pos: (i32, i32),
+        width: usize,
+        height: usize,
+        bpp: u8,
+        packed: &[u8],
+        fg: Color,
+        clip: IRect,
+    ) {
+        self.0
+            .blend_alpha_mask_clipped(pos, width, height, bpp, packed, fg, clip);
     }
 }
 
@@ -642,3 +657,186 @@ const GLYPHS_5X7: [[u8; 5]; 95] = [
     [0x00, 0x41, 0x36, 0x08, 0x00], // '}'
     [0x10, 0x08, 0x08, 0x10, 0x08], // '~'
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cjk_fonts::FONT_CJK_15_4BPP;
+    use crate::pixel::Rgb565;
+    use crate::surface::{ClippedCanvas, StripBuffer};
+
+    /// Spy canvas counting `blend_pixel` vs `blend_alpha_mask_clipped` calls.
+    struct SpyCanvas<'a, C: Canvas + ?Sized> {
+        inner: &'a mut C,
+        blend_pixel_calls: usize,
+        blend_mask_calls: usize,
+        blend_mask_clipped_calls: usize,
+    }
+
+    impl<'a, C: Canvas + ?Sized> SpyCanvas<'a, C> {
+        fn new(inner: &'a mut C) -> Self {
+            Self {
+                inner,
+                blend_pixel_calls: 0,
+                blend_mask_calls: 0,
+                blend_mask_clipped_calls: 0,
+            }
+        }
+    }
+
+    impl<C: Canvas + ?Sized> Canvas for SpyCanvas<'_, C> {
+        fn clip_rect(&self) -> IRect {
+            self.inner.clip_rect()
+        }
+        fn clear(&mut self, color: Color) {
+            self.inner.clear(color);
+        }
+        fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+            self.inner.set_pixel(x, y, color);
+        }
+        fn blend_pixel(&mut self, x: i32, y: i32, fg: Color, alpha: u8) {
+            self.blend_pixel_calls += 1;
+            self.inner.blend_pixel(x, y, fg, alpha);
+        }
+        fn fill_rect(&mut self, rect: IRect, color: Color) {
+            self.inner.fill_rect(rect, color);
+        }
+        fn blend_alpha_mask(
+            &mut self,
+            pos: (i32, i32),
+            width: usize,
+            height: usize,
+            bpp: u8,
+            packed: &[u8],
+            fg: Color,
+        ) {
+            self.blend_mask_calls += 1;
+            self.inner
+                .blend_alpha_mask(pos, width, height, bpp, packed, fg);
+        }
+        fn blend_alpha_mask_clipped(
+            &mut self,
+            pos: (i32, i32),
+            width: usize,
+            height: usize,
+            bpp: u8,
+            packed: &[u8],
+            fg: Color,
+            clip: IRect,
+        ) {
+            self.blend_mask_clipped_calls += 1;
+            self.inner
+                .blend_alpha_mask_clipped(pos, width, height, bpp, packed, fg, clip);
+        }
+    }
+
+    /// Reference wrapper omitting `blend_alpha_mask` and `blend_alpha_mask_clipped` to force scalar fallback.
+    struct FallbackCanvas<'a, C: Canvas + ?Sized>(&'a mut C);
+
+    impl<C: Canvas + ?Sized> Canvas for FallbackCanvas<'_, C> {
+        fn clip_rect(&self) -> IRect {
+            self.0.clip_rect()
+        }
+        fn clear(&mut self, color: Color) {
+            self.0.clear(color);
+        }
+        fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+            self.0.set_pixel(x, y, color);
+        }
+        fn blend_pixel(&mut self, x: i32, y: i32, fg: Color, alpha: u8) {
+            self.0.blend_pixel(x, y, fg, alpha);
+        }
+        fn fill_rect(&mut self, rect: IRect, color: Color) {
+            self.0.fill_rect(rect, color);
+        }
+    }
+
+    #[test]
+    fn draw_text_line_and_dyn_canvas_wrap_hit_clipped_mask_fast_path() {
+        let strip_rect = IRect::new(0, 0, 48, 24);
+        let fg = Color::rgb(0xe8, 0xf2, 0xff);
+        let bg_px = Rgb565(0x18c5);
+        let partial_clips = [
+            IRect::new(4, 3, 28, 12), // all 4 edges clip glyphs
+            IRect::new(0, 5, 19, 9),  // right + top + bottom clip
+            IRect::new(7, 0, 25, 11), // left + bottom clip
+        ];
+
+        for &clip in &partial_clips {
+            // 1) draw_text_line(&font, &mut ClippedCanvas::new(&mut spy, clip), ...)
+            let mut fast_buf = [bg_px; 48 * 24];
+            let mut ref_buf = [bg_px; 48 * 24];
+            {
+                let mut strip = StripBuffer::new(strip_rect, &mut fast_buf).unwrap();
+                let mut spy = SpyCanvas::new(&mut strip);
+                {
+                    let mut clipped = ClippedCanvas::new(&mut spy, clip);
+                    draw_text_line(&FONT_CJK_15_4BPP, &mut clipped, 2, 2, "控制面板", fg, None);
+                }
+                assert!(
+                    spy.blend_mask_clipped_calls > 0,
+                    "expected blend_alpha_mask_clipped fast path for clip={clip:?}"
+                );
+                assert_eq!(
+                    spy.blend_pixel_calls, 0,
+                    "unexpected scalar blend_pixel fallback for clip={clip:?}"
+                );
+            }
+            {
+                let mut strip = StripBuffer::new(strip_rect, &mut ref_buf).unwrap();
+                let mut fallback = FallbackCanvas(&mut strip);
+                let mut clipped = ClippedCanvas::new(&mut fallback, clip);
+                draw_text_line(&FONT_CJK_15_4BPP, &mut clipped, 2, 2, "控制面板", fg, None);
+            }
+            assert_eq!(
+                fast_buf, ref_buf,
+                "draw_text_line fast path diverged from scalar fallback for clip={clip:?}"
+            );
+
+            // 2) ClippedCanvas wrapping DynCanvasWrap (directly exercises DynCanvasWrap::blend_alpha_mask_clipped)
+            let mut wrap_buf = [bg_px; 48 * 24];
+            {
+                let mut strip = StripBuffer::new(strip_rect, &mut wrap_buf).unwrap();
+                let mut spy = SpyCanvas::new(&mut strip);
+                {
+                    let mut dyn_wrap = DynCanvasWrap(&mut spy);
+                    let mut clipped = ClippedCanvas::new(&mut dyn_wrap, clip);
+                    FONT_CJK_15_4BPP.draw_line_dyn(&mut clipped, 2, 2, "控制面板", fg, None);
+                }
+                assert!(
+                    spy.blend_mask_clipped_calls > 0,
+                    "DynCanvasWrap must forward blend_alpha_mask_clipped for clip={clip:?}"
+                );
+                assert_eq!(
+                    spy.blend_pixel_calls, 0,
+                    "DynCanvasWrap fell back to scalar blend_pixel for clip={clip:?}"
+                );
+            }
+            assert_eq!(
+                wrap_buf, ref_buf,
+                "ClippedCanvas<DynCanvasWrap> diverged from scalar fallback for clip={clip:?}"
+            );
+
+            // 3) draw_text_wrapped through ClippedCanvas also stays on fast path
+            let mut wrapped_fast = [bg_px; 48 * 24];
+            let mut wrapped_ref = [bg_px; 48 * 24];
+            {
+                let mut strip = StripBuffer::new(strip_rect, &mut wrapped_fast).unwrap();
+                let mut spy = SpyCanvas::new(&mut strip);
+                {
+                    let mut clipped = ClippedCanvas::new(&mut spy, clip);
+                    draw_text_wrapped(&FONT_CJK_15_4BPP, &mut clipped, 2, 2, 32, "控制面板", fg);
+                }
+                assert!(spy.blend_mask_clipped_calls > 0);
+                assert_eq!(spy.blend_pixel_calls, 0);
+            }
+            {
+                let mut strip = StripBuffer::new(strip_rect, &mut wrapped_ref).unwrap();
+                let mut fallback = FallbackCanvas(&mut strip);
+                let mut clipped = ClippedCanvas::new(&mut fallback, clip);
+                draw_text_wrapped(&FONT_CJK_15_4BPP, &mut clipped, 2, 2, 32, "控制面板", fg);
+            }
+            assert_eq!(wrapped_fast, wrapped_ref);
+        }
+    }
+}
