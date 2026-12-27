@@ -288,6 +288,94 @@ where
         self.write_cmd(0x2B, &raset)?; // RASET
         Ok(())
     }
+
+    /// Clips `rect` to display bounds; if non-empty, sends `CASET`, `RASET`, `RAMWR` (`0x2C`),
+    /// leaves `DC` high for subsequent [`Self::write_pixels`] bursts, and returns the clipped rect.
+    pub fn begin_window(&mut self, rect: IRect) -> Result<IRect, HalError<SPI::Error, PinErr>> {
+        let clipped = rect.intersect(self.config.bounds());
+        if clipped.is_empty() {
+            return Ok(clipped);
+        }
+        self.set_address_window(clipped)?;
+        self.dc.set_low().map_err(HalError::Pin)?;
+        self.spi.write(&[0x2C]).map_err(HalError::Bus)?;
+        self.dc.set_high().map_err(HalError::Pin)?;
+        Ok(clipped)
+    }
+
+    /// Streams big-endian RGB565 pixels while `DC` remains high (after [`Self::begin_window`]).
+    ///
+    /// Uses a 64-byte stack buffer for transfers of `<= 32` pixels and a 512-byte stack buffer
+    /// for larger bursts, avoiding 512-byte stack zero-initialization on tiny spans.
+    pub fn write_pixels(&mut self, pixels: &[Rgb565]) -> Result<(), HalError<SPI::Error, PinErr>> {
+        if pixels.is_empty() {
+            return Ok(());
+        }
+        if pixels.len() <= 32 {
+            let mut chunk = [0u8; 64];
+            let mut filled = 0usize;
+            for &px in pixels {
+                let [hi, lo] = px.to_be_bytes();
+                chunk[filled] = hi;
+                chunk[filled + 1] = lo;
+                filled += 2;
+            }
+            self.spi.write(&chunk[..filled]).map_err(HalError::Bus)
+        } else {
+            self.write_pixels_large(pixels)
+        }
+    }
+
+    #[inline(never)]
+    fn write_pixels_large(&mut self, pixels: &[Rgb565]) -> Result<(), HalError<SPI::Error, PinErr>> {
+        let mut chunk = [0u8; 512];
+        let mut filled = 0usize;
+        for &px in pixels {
+            let [hi, lo] = px.to_be_bytes();
+            chunk[filled] = hi;
+            chunk[filled + 1] = lo;
+            filled += 2;
+            if filled == chunk.len() {
+                self.spi.write(&chunk).map_err(HalError::Bus)?;
+                filled = 0;
+            }
+        }
+        if filled > 0 {
+            self.spi.write(&chunk[..filled]).map_err(HalError::Bus)?;
+        }
+        Ok(())
+    }
+
+    fn flush_clipped_rows(
+        &mut self,
+        rect: IRect,
+        clipped: IRect,
+        src_w: usize,
+        pixels: &[Rgb565],
+        chunk: &mut [u8],
+    ) -> Result<(), HalError<SPI::Error, PinErr>> {
+        let x_skip = (clipped.x0 - rect.x0) as usize;
+        let row_len = clipped.width() as usize;
+        let mut filled = 0usize;
+        for y in clipped.y0..clipped.y1 {
+            let row_idx = (y - rect.y0) as usize;
+            let start = row_idx * src_w + x_skip;
+            for &px in &pixels[start..start + row_len] {
+                let [hi, lo] = px.to_be_bytes();
+                chunk[filled] = hi;
+                chunk[filled + 1] = lo;
+                filled += 2;
+                if filled == chunk.len() {
+                    self.spi.write(chunk).map_err(HalError::Bus)?;
+                    filled = 0;
+                }
+            }
+        }
+        if filled > 0 {
+            self.spi.write(&chunk[..filled]).map_err(HalError::Bus)?;
+        }
+        Ok(())
+    }
 }
 
 impl<SPI, DC, RST, PinErr> DisplaySink<Rgb565> for St7789<SPI, DC, RST>
@@ -299,61 +387,28 @@ where
     type Error = HalError<SPI::Error, PinErr>;
 
     fn flush(&mut self, rect: IRect, pixels: &[Rgb565]) -> Result<(), Self::Error> {
-        let clipped = rect.intersect(self.config.bounds());
+        let src_w = rect.width() as usize;
+        let needed = src_w.saturating_mul(rect.height() as usize);
+        if rect.is_empty() || pixels.len() < needed {
+            return Ok(());
+        }
+        let clipped = self.begin_window(rect)?;
         if clipped.is_empty() {
             return Ok(());
         }
-        let src_w = rect.width() as usize;
-        let needed = src_w.saturating_mul(rect.height() as usize);
-        if pixels.len() < needed {
-            return Ok(());
-        }
-
-        self.set_address_window(clipped)?;
-
-        // Begin RAMWR (0x2C), then keep DC high while streaming big-endian RGB565 bursts.
-        self.dc.set_low().map_err(HalError::Pin)?;
-        self.spi.write(&[0x2C]).map_err(HalError::Bus)?;
-        self.dc.set_high().map_err(HalError::Pin)?;
-
-        // Five payload writes per 284x4 strip, with a bounded 512-byte stack buffer.
-        let mut chunk = [0u8; 512];
-        let mut filled = 0usize;
 
         if clipped == rect {
-            for &px in &pixels[..needed] {
-                let [hi, lo] = px.to_be_bytes();
-                chunk[filled] = hi;
-                chunk[filled + 1] = lo;
-                filled += 2;
-                if filled == chunk.len() {
-                    self.spi.write(&chunk).map_err(HalError::Bus)?;
-                    filled = 0;
-                }
-            }
+            self.write_pixels(&pixels[..needed])
         } else {
-            let x_skip = (clipped.x0 - rect.x0) as usize;
-            let row_len = clipped.width() as usize;
-            for y in clipped.y0..clipped.y1 {
-                let row_idx = (y - rect.y0) as usize;
-                let start = row_idx * src_w + x_skip;
-                for &px in &pixels[start..start + row_len] {
-                    let [hi, lo] = px.to_be_bytes();
-                    chunk[filled] = hi;
-                    chunk[filled + 1] = lo;
-                    filled += 2;
-                    if filled == chunk.len() {
-                        self.spi.write(&chunk).map_err(HalError::Bus)?;
-                        filled = 0;
-                    }
-                }
+            let visible = (clipped.width() as usize).saturating_mul(clipped.height() as usize);
+            if visible <= 32 {
+                let mut chunk = [0u8; 64];
+                self.flush_clipped_rows(rect, clipped, src_w, pixels, &mut chunk)
+            } else {
+                let mut chunk = [0u8; 512];
+                self.flush_clipped_rows(rect, clipped, src_w, pixels, &mut chunk)
             }
         }
-
-        if filled > 0 {
-            self.spi.write(&chunk[..filled]).map_err(HalError::Bus)?;
-        }
-        Ok(())
     }
 }
 

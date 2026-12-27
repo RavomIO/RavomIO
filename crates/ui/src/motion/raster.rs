@@ -1,5 +1,5 @@
 //! Integer motion primitives for strip renderers. All storage belongs to the caller.
-use crate::{DamageList, Easing, IRect, Rgb565, StripBuffer};
+use crate::{DamageList, Easing, FixedEasing, IRect, Rgb565, StripBuffer};
 
 /// Blend encoded RGB565 channels, 0 = source, 256 or more = destination.
 #[inline]
@@ -226,6 +226,12 @@ impl CircularReveal {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TransitionCurve {
+    Fixed(FixedEasing),
+    CubicBezier(f32, f32, f32, f32),
+}
+
 /// Time-driven, interruptible circular reveal controller.
 ///
 /// Advances monotonically in radius based on caller-provided timestamps, directly emitting
@@ -233,7 +239,7 @@ impl CircularReveal {
 pub struct CircularTransition {
     reveal: CircularReveal,
     duration: u32,
-    easing: Easing,
+    curve: TransitionCurve,
     start: u64,
     paused_at: Option<u64>,
     drawn_permille: u16,
@@ -249,7 +255,7 @@ impl CircularTransition {
         Some(Self {
             reveal,
             duration,
-            easing: Easing::EaseOut,
+            curve: TransitionCurve::Fixed(FixedEasing::EaseOut),
             start: now,
             paused_at: None,
             drawn_permille: 0,
@@ -259,11 +265,35 @@ impl CircularTransition {
 
     /// Sets the easing curve used to map elapsed time to radius progress.
     ///
+    /// Built-in curves (`Linear`, `EaseIn`, `EaseOut`, `EaseInOut`) evaluate in pure integer Q16
+    /// arithmetic without soft-float overhead; `CubicBezier` retains full floating-point evaluation.
     /// Radius growth is always clamped to remain monotonically non-decreasing.
     #[inline]
     #[must_use]
     pub const fn with_easing(mut self, easing: Easing) -> Self {
-        self.easing = easing;
+        self.curve = match easing {
+            Easing::Linear => TransitionCurve::Fixed(FixedEasing::Linear),
+            Easing::EaseIn => TransitionCurve::Fixed(FixedEasing::EaseIn),
+            Easing::EaseOut => TransitionCurve::Fixed(FixedEasing::EaseOut),
+            Easing::EaseInOut => TransitionCurve::Fixed(FixedEasing::EaseInOut),
+            Easing::CubicBezier(x1, y1, x2, y2) => TransitionCurve::CubicBezier(x1, y1, x2, y2),
+        };
+        self
+    }
+
+    /// Sets a pure-integer Q16 [`FixedEasing`] curve (zero floating-point operations).
+    #[inline]
+    #[must_use]
+    pub const fn with_fixed_easing(mut self, easing: FixedEasing) -> Self {
+        self.curve = TransitionCurve::Fixed(easing);
+        self
+    }
+
+    /// Uses the pure-integer Q16 cubic ease-out curve (`1 - (1 - t)^3`).
+    #[inline]
+    #[must_use]
+    pub const fn with_cubic_out(mut self) -> Self {
+        self.curve = TransitionCurve::Fixed(FixedEasing::CubicOut);
         self
     }
 
@@ -382,9 +412,18 @@ impl CircularTransition {
             if elapsed >= self.duration as u64 {
                 1000
             } else {
-                let t = (elapsed as f32 / self.duration as f32).clamp(0.0, 1.0);
-                let eased = self.easing.at(t).clamp(0.0, 1.0);
-                ((eased * 1000.0 + 0.5) as u16).clamp(self.drawn_permille, 1000)
+                match self.curve {
+                    TransitionCurve::Fixed(fixed) => {
+                        let t_q16 = ((elapsed << 16) / self.duration as u64) as u32;
+                        let eased_q16 = fixed.at(t_q16);
+                        (((eased_q16 * 1000 + 32768) >> 16) as u16).clamp(self.drawn_permille, 1000)
+                    }
+                    TransitionCurve::CubicBezier(x1, y1, x2, y2) => {
+                        let t = (elapsed as f32 / self.duration as f32).clamp(0.0, 1.0);
+                        let eased = Easing::CubicBezier(x1, y1, x2, y2).at(t).clamp(0.0, 1.0);
+                        ((eased * 1000.0 + 0.5) as u16).clamp(self.drawn_permille, 1000)
+                    }
+                }
             }
         };
 
@@ -583,5 +622,55 @@ mod tests {
             fb, [third_px; 80],
             "final frame after rapid reverse must have zero ghosting"
         );
+    }
+
+    #[test]
+    fn circular_transition_fixed_curves_and_cubic_out_cover_all_pixels_once() {
+        let bounds = IRect::new(0, 0, 12, 10);
+        let curves = [
+            CircularTransition::new((6, 5), bounds, 200, 0)
+                .unwrap()
+                .with_easing(Easing::Linear),
+            CircularTransition::new((6, 5), bounds, 200, 0)
+                .unwrap()
+                .with_easing(Easing::EaseIn),
+            CircularTransition::new((6, 5), bounds, 200, 0)
+                .unwrap()
+                .with_easing(Easing::EaseOut),
+            CircularTransition::new((6, 5), bounds, 200, 0)
+                .unwrap()
+                .with_easing(Easing::EaseInOut),
+            CircularTransition::new((6, 5), bounds, 200, 0)
+                .unwrap()
+                .with_cubic_out(),
+            CircularTransition::new((6, 5), bounds, 200, 0)
+                .unwrap()
+                .with_fixed_easing(FixedEasing::CubicOut),
+        ];
+        for mut tr in curves {
+            let mut hits = [0u8; 120];
+            let mut prev_p = 0;
+            for t in (0..=200).step_by(17) {
+                tr.step(t, |s| {
+                    for y in s.y0..s.y1 {
+                        for x in s.x0..s.x1 {
+                            hits[(y * 12 + x) as usize] += 1;
+                        }
+                    }
+                });
+                assert!(tr.progress_permille() >= prev_p);
+                prev_p = tr.progress_permille();
+            }
+            tr.step(200, |s| {
+                for y in s.y0..s.y1 {
+                    for x in s.x0..s.x1 {
+                        hits[(y * 12 + x) as usize] += 1;
+                    }
+                }
+            });
+            assert!(!tr.is_active());
+            assert_eq!(tr.progress_permille(), 1000);
+            assert_eq!(hits, [1; 120]);
+        }
     }
 }

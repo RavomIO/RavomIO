@@ -108,6 +108,44 @@ mod embedded_hal_tests {
         );
     }
 
+    #[test]
+    fn st7789_begin_window_and_write_pixels_stream_small_and_large_bursts() {
+        let state = SharedPinState::default();
+        let spi = RecordingSpi {
+            pin: state.clone(),
+            cmds: Vec::new(),
+            data_bytes: Vec::new(),
+        };
+        let mut st = St7789::without_rst(spi, MockDcPin(state.clone()), St7789Config::catcat_284x240());
+
+        // Out-of-bounds window emits no commands and returns empty rect.
+        let empty = st.begin_window(IRect::new(300, 0, 10, 10)).unwrap();
+        assert!(empty.is_empty());
+
+        // Partially out-of-bounds window clips cleanly and sets DC high after RAMWR.
+        let clipped = st.begin_window(IRect::new(-2, 10, 10, 50)).unwrap();
+        assert_eq!(clipped, IRect::new(0, 10, 8, 50));
+        assert!(*state.dc_high.borrow());
+
+        // Empty slice is a no-op; small (<= 32 px) and large (> 32 px) bursts stream big-endian.
+        st.write_pixels(&[]).unwrap();
+        let small: Vec<Rgb565> = (0..16).map(|i| Rgb565(0x1000 + i)).collect();
+        let large: Vec<Rgb565> = (0..384).map(|i| Rgb565(0x2000 + i)).collect();
+        st.write_pixels(&small).unwrap();
+        st.write_pixels(&large).unwrap();
+
+        let (spi, _, _) = st.into_parts();
+        assert_eq!(spi.cmds, vec![0x2A, 0x2B, 0x2C]);
+        let mut expected = vec![
+            0, 18, 0, 25, // CASET: x_offset=18, 0..=7 -> 18..=25
+            0, 10, 0, 59, // RASET: 10..=59
+        ];
+        for px in small.iter().chain(large.iter()) {
+            expected.extend_from_slice(&px.to_be_bytes());
+        }
+        assert_eq!(spi.data_bytes, expected);
+    }
+
     struct RecordingI2c {
         packets: Vec<(u8, Vec<u8>)>,
     }
