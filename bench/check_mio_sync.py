@@ -159,13 +159,15 @@ def split_prod_and_test(source: str) -> tuple[str, str]:
 
 
 def normalize_prod_section(rel: str, prod_src: str) -> str:
+    # Normalize crate name in rustdoc examples (`mio_embedded` vs `ravomio_ui`).
+    normalized = prod_src.replace("/// use mio_embedded::", "/// use ravomio_ui::")
     if rel == "icon.rs":
         # Mio imports `cpui_icons` as a workspace crate; RavomIO embeds it as `crate::icons`.
         return (
-            prod_src.replace("`cpui_icons::IconName`", "`crate::icons::IconName`")
+            normalized.replace("`cpui_icons::IconName`", "`crate::icons::IconName`")
             .replace("use cpui_icons::{", "use crate::icons::{")
         )
-    return prod_src
+    return normalized
 
 
 def normalize_test_section(test_src: str) -> str:

@@ -58,6 +58,17 @@ impl Color {
         Xrgb8888(((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32))
     }
 
+    /// Q8 progress (`0..=256`, saturated at `256`). Pure integer rounding to nearest.
+    #[inline]
+    pub const fn lerp_q8(self, other: Self, progress: u16) -> Self {
+        let t = if progress > 256 { 256 } else { progress as i32 };
+        let r = (self.r as i32 + (((other.r as i32 - self.r as i32) * t + 128) >> 8)) as u8;
+        let g = (self.g as i32 + (((other.g as i32 - self.g as i32) * t + 128) >> 8)) as u8;
+        let b = (self.b as i32 + (((other.b as i32 - self.b as i32) * t + 128) >> 8)) as u8;
+        let a = (self.a as i32 + (((other.a as i32 - self.a as i32) * t + 128) >> 8)) as u8;
+        Self::rgba(r, g, b, a)
+    }
+
     /// Q16 progress, saturated at 65536. Round ties toward the larger channel.
     #[inline]
     pub fn lerp_q16(self, other: Self, progress: u32) -> Self {
@@ -74,21 +85,31 @@ impl Color {
     /// Linearly interpolates between `self` and `other` by `t` (`0.0..=1.0`).
     #[inline]
     pub fn lerp(self, other: Self, t: f32) -> Self {
-        let t = t.clamp(0.0, 1.0);
-        #[cfg(all(target_arch = "riscv32", not(target_feature = "f")))]
-        if !t.is_nan() {
-            return self.lerp_q16(other, (t * 65536.0 + 0.5) as u32);
+        #[cfg(any(
+            all(target_arch = "riscv32", not(target_feature = "f")),
+            all(target_arch = "arm", not(target_feature = "vfp2"))
+        ))]
+        {
+            let t_q16 = crate::motion::f32_to_q16_clamped(t, 0, crate::motion::Q16_ONE_I32) as u32;
+            self.lerp_q16(other, t_q16)
         }
-        let lerp_u8 = |a: u8, b: u8| -> u8 {
-            let af = a as f32;
-            let bf = b as f32;
-            (af + (bf - af) * t + 0.5) as u8
-        };
-        Self {
-            r: lerp_u8(self.r, other.r),
-            g: lerp_u8(self.g, other.g),
-            b: lerp_u8(self.b, other.b),
-            a: lerp_u8(self.a, other.a),
+        #[cfg(not(any(
+            all(target_arch = "riscv32", not(target_feature = "f")),
+            all(target_arch = "arm", not(target_feature = "vfp2"))
+        )))]
+        {
+            let t = t.clamp(0.0, 1.0);
+            let lerp_u8 = |a: u8, b: u8| -> u8 {
+                let af = a as f32;
+                let bf = b as f32;
+                (af + (bf - af) * t + 0.5) as u8
+            };
+            Self {
+                r: lerp_u8(self.r, other.r),
+                g: lerp_u8(self.g, other.g),
+                b: lerp_u8(self.b, other.b),
+                a: lerp_u8(self.a, other.a),
+            }
         }
     }
 
@@ -235,5 +256,31 @@ impl Pixel for Xrgb8888 {
             ((self.0 >> 8) & 0xFF) as u8,
             (self.0 & 0xFF) as u8,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lerp_q8_and_q16_match_f32_reference_within_one_lsb() {
+        let a = Color::rgba(17, 240, 83, 64);
+        let b = Color::rgba(229, 19, 250, 255);
+        assert_eq!(a.lerp_q8(b, 0), a);
+        assert_eq!(a.lerp_q8(b, 256), b);
+        assert_eq!(a.lerp_q8(b, 500), b);
+
+        for step in 0..=256u16 {
+            let t = step as f32 / 256.0;
+            let q8 = a.lerp_q8(b, step);
+            let q16 = a.lerp_q16(b, (step as u32) << 8);
+            let f = a.lerp(b, t);
+            assert_eq!(q8, q16, "q8 and aligned q16 must match exactly at step {step}");
+            assert!(q8.r.abs_diff(f.r) <= 1);
+            assert!(q8.g.abs_diff(f.g) <= 1);
+            assert!(q8.b.abs_diff(f.b) <= 1);
+            assert!(q8.a.abs_diff(f.a) <= 1);
+        }
     }
 }

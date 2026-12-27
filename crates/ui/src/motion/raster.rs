@@ -3,7 +3,17 @@ use core::ops::Range;
 
 use crate::{DamageList, Easing, FixedEasing, IRect, Rgb565, StripBuffer};
 
-/// Blend encoded RGB565 channels, 0 = source, 256 or more = destination.
+/// Blend encoded RGB565 channels, `0` = source, `256` or more = destination.
+///
+/// # Examples
+///
+/// ```
+/// use ravomio_ui::{Rgb565, mix_rgb565};
+///
+/// assert_eq!(mix_rgb565(Rgb565::BLACK, Rgb565::WHITE, 0), Rgb565::BLACK);
+/// assert_eq!(mix_rgb565(Rgb565::BLACK, Rgb565::WHITE, 256), Rgb565::WHITE);
+/// assert_eq!(mix_rgb565(Rgb565::BLACK, Rgb565::WHITE, 999), Rgb565::WHITE);
+/// ```
 #[inline]
 pub fn mix_rgb565(a: Rgb565, b: Rgb565, phase: u32) -> Rgb565 {
     let phase = phase.min(256);
@@ -1412,6 +1422,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mix_rgb565_endpoints_clamping_and_channel_isolation() {
+        let red = Rgb565(0xf800);
+        let green = Rgb565(0x07e0);
+        let blue = Rgb565(0x001f);
+        assert_eq!(mix_rgb565(red, blue, 0), red);
+        assert_eq!(mix_rgb565(red, blue, 256), blue);
+        assert_eq!(mix_rgb565(red, blue, 1024), blue);
+
+        // Blending black -> pure green must never leak into red or blue channels.
+        let mut prev_g = 0u16;
+        for phase in 0..=256 {
+            let mixed = mix_rgb565(Rgb565::BLACK, green, phase);
+            assert_eq!(mixed.0 & !0x07e0, 0);
+            let g = (mixed.0 >> 5) & 0x3f;
+            assert!(g >= prev_g);
+            prev_g = g;
+        }
+        assert_eq!(prev_g, 0x3f);
+    }
+
+    #[test]
+    fn raster_fade_empty_unchanged_and_period_throttling() {
+        assert!(RasterFade::new(IRect::EMPTY, [Rgb565::BLACK; 4], 100, 10).is_none());
+
+        let r = IRect::new(0, 0, 2, 2);
+        let mut fade = RasterFade::new(r, [Rgb565::BLACK; 8], 100, 20).unwrap();
+        let mut row = [Rgb565(0x1234); 2];
+        // Initial observation establishes baseline without starting transition.
+        fade.observe(0, 0, &mut row);
+        fade.observe(0, 1, &mut row);
+        assert!(!fade.active());
+
+        // Identical redraw after begin() produces no dirty pixels.
+        fade.begin();
+        fade.observe(0, 0, &mut row);
+        fade.observe(0, 1, &mut row);
+        assert!(!fade.active());
+        assert_eq!(fade.next(0, false), None);
+
+        // Changing one pixel triggers period-throttled progression.
+        fade.begin();
+        let mut changed = [Rgb565(0x1234), Rgb565::WHITE];
+        fade.observe(0, 0, &mut changed);
+        assert!(fade.active());
+        // First next() starts timer at t=100; period=20 -> returns None until t>=120.
+        assert_eq!(fade.next(100, false), None);
+        assert_eq!(fade.next(115, false), None);
+        assert_eq!(fade.next(120, false), Some(IRect::new(1, 0, 1, 1)));
+        assert_eq!(fade.next(200, false), Some(IRect::new(1, 0, 1, 1)));
+        assert!(!fade.active());
+    }
+
+    #[test]
+    fn circular_reveal_rejects_invalid_origin_and_oversized_bounds() {
+        let r = IRect::new(10, 10, 20, 20);
+        assert!(CircularReveal::new((9, 10), r).is_none());
+        assert!(CircularReveal::new((30, 10), r).is_none());
+        assert!(CircularReveal::new((10, 30), r).is_none());
+        assert!(CircularReveal::new((0, 0), IRect::EMPTY).is_none());
+        assert!(CircularReveal::new((0, 0), IRect::new(0, 0, 16385, 10)).is_none());
+        assert!(CircularReveal::new((10, 10), r).is_some());
+    }
+    #[test]
     fn budget_clipping_reversal_and_zero_duration() {
         let r = IRect::new(3, 2, 2, 1);
         let black = Rgb565(0);
@@ -1720,6 +1793,7 @@ mod tests {
         let mut prev_r = tr.current_radius();
         let mut prev_p = tr.progress_permille();
 
+        // Step at t=1020
         assert!(tr.step(1020, |s| {
             for y in s.y0..s.y1 {
                 for x in s.x0..s.x1 {
@@ -1732,12 +1806,14 @@ mod tests {
         prev_r = tr.current_radius();
         prev_p = tr.progress_permille();
 
+        // Pause at t=1030, advance time while paused -> nothing emitted, progress frozen
         tr.pause(1030);
         assert!(tr.is_paused());
         assert!(!tr.step(1080, |_| panic!("paused transition must not emit")));
         assert_eq!(tr.progress_permille(), prev_p);
         assert_eq!(tr.current_radius(), prev_r);
 
+        // Resume at t=1200 (170ms paused). Slow frame jumps to t=1250 -> catches up skipped rings.
         tr.resume(1200);
         assert!(!tr.is_paused());
         assert!(tr.step(1250, |s| {
@@ -1751,6 +1827,7 @@ mod tests {
         assert!(tr.progress_permille() > prev_p);
         assert!(tr.is_active());
 
+        // Final frame at t=1300 (elapsed = 130ms > 100ms) -> covers remaining pixels cleanly.
         assert!(tr.step(1300, |s| {
             for y in s.y0..s.y1 {
                 for x in s.x0..s.x1 {
@@ -1806,6 +1883,7 @@ mod tests {
 
             assert!(tr.cancel(|s| paint_span(&mut fb, s, old_px)));
             assert!(!tr.is_active());
+            assert!(!tr.cancel(|_| panic!("second cancel must be no-op")));
             assert_eq!(fb, [old_px; 80], "band_h={band_h}: cancel must leave zero ghosting");
 
             let mut tr = CircularTransition::new((2, 2), bounds, 100, 100)
@@ -1815,10 +1893,13 @@ mod tests {
             assert!(tr.step(130, |s| paint_span(&mut fb, s, new_px)));
             tr.reverse(135);
             assert!(tr.step(160, |s| paint_span(&mut fb, s, old_px)));
+            assert!(!tr.restart((99, 99), 80, 162), "out-of-bounds origin must be rejected");
+            assert!(tr.is_active());
             assert!(tr.restart((8, 6), 80, 165));
             assert!(tr.step(200, |s| paint_span(&mut fb, s, third_px)));
-            assert!(tr.step(250, |s| paint_span(&mut fb, s, third_px)));
+            assert!(tr.finish(|s| paint_span(&mut fb, s, third_px)));
             assert!(!tr.is_active());
+            assert!(!tr.finish(|_| panic!("second finish must be no-op")));
             assert_eq!(
                 fb, [third_px; 80],
                 "band_h={band_h}: final frame after rapid reverse must have zero ghosting"
