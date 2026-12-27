@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Verify hot-path rendering and motion sync contract between RavomIO and Mio.
+"""Verify hot-path rendering, typography, icon, and motion sync contract between RavomIO and Mio.
 
-Compares the four shared core hot-path modules:
+Compares the seven shared core hot-path modules:
   - surface.rs       (Canvas::blend_alpha_mask_clipped, ClippedCanvas fast path, StripBuffer::blit_2x)
   - pixel.rs         (Rgb565::blend_mask, Color::lerp_q16, Color::blend_over)
+  - font.rs          (DynCanvasWrap::blend_alpha_mask_clipped, PackedFont, draw_text_line, draw_text_wrapped)
+  - icon.rs          (draw_icon, draw_icon_aa, draw_icon_rotated_aa, draw_shapes_rotated_aa, rasterize_icon_ssaa)
+  - accel.rs         (AcceleratedStripBuffer::blend_alpha_mask_clipped)
   - motion/fixed.rs  (FixedEasing::CubicOut Q16, FixedTransition)
   - motion/raster.rs (RasterFade, DiffCrossfade, CircularReveal::ring_banded,
                       CircularTransition, DirectionalWipe / CurtainTransition,
@@ -11,7 +14,8 @@ Compares the four shared core hot-path modules:
 
 Exits 0 only when:
   1. All required shared symbols, capabilities, and re-exports exist in both repos.
-  2. Production code (outside #[cfg(test)]) is 100% byte-for-byte identical.
+  2. Production code (outside #[cfg(test)]) is 100% identical (allowing only the in-crate
+     `crate::icons` vs external `cpui_icons` module path in `icon.rs`).
   3. Test suites match with zero drift (allowing only the single Mio-only
      `#[cfg(feature = "std")]` guard on test diagnostics).
 """
@@ -27,6 +31,9 @@ from pathlib import Path
 SYNC_FILES: tuple[str, ...] = (
     "surface.rs",
     "pixel.rs",
+    "font.rs",
+    "icon.rs",
+    "accel.rs",
     "motion/fixed.rs",
     "motion/raster.rs",
 )
@@ -50,6 +57,30 @@ REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
         "pub struct Rgb565",
         "pub trait Pixel",
         "fn blend_mask(",
+    ),
+    "font.rs": (
+        "struct DynCanvasWrap",
+        "fn blend_alpha_mask_clipped(",
+        "pub struct PackedFont",
+        "pub fn draw_text_line<",
+        "pub fn draw_text_wrapped<",
+        "fn draw_text_line_and_dyn_canvas_wrap_hit_clipped_mask_fast_path(",
+    ),
+    "icon.rs": (
+        "pub fn draw_icon<",
+        "pub fn draw_icon_rotated<",
+        "pub fn draw_shapes_rotated<",
+        "pub fn rasterize_icon_ssaa(",
+        "pub fn draw_icon_aa<",
+        "pub fn draw_icon_rotated_aa<",
+        "pub fn draw_shapes_rotated_aa<",
+        "fn ssaa_produces_multi_level_aa_on_diagonal_and_curved_icons(",
+        "fn draw_icon_aa_and_rotated_aa_produce_smooth_coverage_and_clip_cleanly(",
+    ),
+    "accel.rs": (
+        "pub struct AcceleratedStripBuffer",
+        "fn blend_alpha_mask_clipped(",
+        "fn accelerated_strip_buffer_forwards_clipped_alpha_mask(",
     ),
     "motion/fixed.rs": (
         "pub enum FixedEasing",
@@ -92,7 +123,7 @@ REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-REQUIRED_REEXPORTS: tuple[str, ...] = (
+REQUIRED_MOTION_REEXPORTS: tuple[str, ...] = (
     "CircularReveal",
     "CircularTransition",
     "CurtainTransition",
@@ -106,6 +137,16 @@ REQUIRED_REEXPORTS: tuple[str, ...] = (
     "apply_soft_leading_edge",
 )
 
+REQUIRED_LIB_EXTRA_REEXPORTS: tuple[str, ...] = (
+    "PackedFont",
+    "draw_text_line",
+    "draw_icon",
+    "draw_icon_aa",
+    "draw_icon_rotated_aa",
+    "draw_shapes_rotated_aa",
+    "rasterize_icon_ssaa",
+)
+
 CFG_TEST_RE = re.compile(r"^#\[cfg\(test\)\]", re.MULTILINE)
 STD_TEST_CFG_RE = re.compile(r'^[ \t]*#\[cfg\(feature = "std"\)\]\r?\n', re.MULTILINE)
 
@@ -115,6 +156,16 @@ def split_prod_and_test(source: str) -> tuple[str, str]:
     if match is None:
         return source, ""
     return source[: match.start()], source[match.start() :]
+
+
+def normalize_prod_section(rel: str, prod_src: str) -> str:
+    if rel == "icon.rs":
+        # Mio imports `cpui_icons` as a workspace crate; RavomIO embeds it as `crate::icons`.
+        return (
+            prod_src.replace("`cpui_icons::IconName`", "`crate::icons::IconName`")
+            .replace("use cpui_icons::{", "use crate::icons::{")
+        )
+    return prod_src
 
 
 def normalize_test_section(test_src: str) -> str:
@@ -138,13 +189,17 @@ def format_diff(a: str, b: str, fromfile: str, tofile: str, max_lines: int = 80)
 
 
 def check_reexports(src_dir: Path, label: str, errors: list[str]) -> None:
-    for rel in ("motion.rs", "lib.rs"):
+    checks: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("motion.rs", REQUIRED_MOTION_REEXPORTS),
+        ("lib.rs", REQUIRED_MOTION_REEXPORTS + REQUIRED_LIB_EXTRA_REEXPORTS),
+    )
+    for rel, required in checks:
         path = src_dir / rel
         if not path.is_file():
             errors.append(f"[{label}] missing file: {path}")
             continue
         text = path.read_text(encoding="utf-8")
-        missing = [sym for sym in REQUIRED_REEXPORTS if sym not in text]
+        missing = [sym for sym in required if sym not in text]
         if missing:
             errors.append(
                 f"[{label}] {rel} missing required re-exports: {', '.join(missing)}"
@@ -154,7 +209,7 @@ def check_reexports(src_dir: Path, label: str, errors: list[str]) -> None:
 def main() -> int:
     default_ravomio = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
-        description="Check RavomIO <-> Mio core rendering & motion hot-path sync contract."
+        description="Check RavomIO <-> Mio core rendering, font, icon & motion hot-path sync contract."
     )
     parser.add_argument(
         "--ravomio-root",
@@ -192,7 +247,7 @@ def main() -> int:
     errors: list[str] = []
     max_diff_lines = 10_000 if args.verbose else 60
 
-    print(f"Checking RavomIO <-> Mio hot-path sync contract:")
+    print("Checking RavomIO <-> Mio hot-path sync contract:")
     print(f"  RavomIO: {rav_src}")
     print(f"  Mio:     {mio_src}")
 
@@ -219,13 +274,16 @@ def main() -> int:
         rav_prod, rav_test = split_prod_and_test(rav_text)
         mio_prod, mio_test = split_prod_and_test(mio_text)
 
-        prod_ok = rav_prod == mio_prod
+        rav_prod_norm = normalize_prod_section(rel, rav_prod)
+        mio_prod_norm = normalize_prod_section(rel, mio_prod)
+
+        prod_ok = rav_prod_norm == mio_prod_norm
         test_ok = normalize_test_section(rav_test) == normalize_test_section(mio_test)
 
         if not prod_ok:
             diff = format_diff(
-                mio_prod,
-                rav_prod,
+                mio_prod_norm,
+                rav_prod_norm,
                 f"mio/{rel} (prod)",
                 f"ravomio/{rel} (prod)",
                 max_lines=max_diff_lines,
@@ -257,10 +315,13 @@ def main() -> int:
             print(f"- {err}", file=sys.stderr)
         return 1
 
+    total_reexports = len(REQUIRED_MOTION_REEXPORTS) + len(REQUIRED_LIB_EXTRA_REEXPORTS)
     print(
-        f"  [OK] {'re-exports':<18} motion.rs + lib.rs ({len(REQUIRED_REEXPORTS)}/{len(REQUIRED_REEXPORTS)} shared symbols)"
+        f"  [OK] {'re-exports':<18} motion.rs + lib.rs ({total_reexports}/{total_reexports} shared symbols)"
     )
-    print("Sync contract verification PASSED: 0 drift across all 4 hot-path modules.")
+    print(
+        f"Sync contract verification PASSED: 0 drift across all {len(SYNC_FILES)} hot-path modules."
+    )
     return 0
 
 
