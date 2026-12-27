@@ -10,14 +10,18 @@ pub fn mix_rgb565(a: Rgb565, b: Rgb565, phase: u32) -> Rgb565 {
     Rgb565((channel(0xf800) | channel(0x07e0) | channel(0x1f)) as u16)
 }
 
-/// Reversible quadratic ease-out. Observe the initial image before calling begin.
-/// Time and period use the same caller-defined ticks. No internal allocation.
+/// Reversible fixed-point eased pixel-diff animator. Observe the initial image before calling
+/// [`Self::begin`]. Time and period use the same caller-defined ticks. No internal allocation.
 pub struct RasterFade<B> {
     bounds: IRect,
     cache: B,
     area: usize,
     damage: DamageList<1>,
     capturing: bool,
+    primed: bool,
+    easing: FixedEasing,
+    zero_initial_lag: bool,
+    default_duration: u32,
     duration: u32,
     period: u32,
     start: u64,
@@ -42,6 +46,10 @@ impl<B: AsMut<[Rgb565]> + AsRef<[Rgb565]>> RasterFade<B> {
             area,
             damage: DamageList::new(),
             capturing: false,
+            primed: false,
+            easing: FixedEasing::EaseOut,
+            zero_initial_lag: false,
+            default_duration: duration,
             duration,
             period,
             start: 0,
@@ -49,33 +57,107 @@ impl<B: AsMut<[Rgb565]> + AsRef<[Rgb565]>> RasterFade<B> {
             phase: 256,
         })
     }
+
+    /// Configures the pure-integer Q16 easing curve (default: [`FixedEasing::EaseOut`]).
+    #[inline]
+    #[must_use]
+    pub fn with_easing(mut self, easing: FixedEasing) -> Self {
+        self.easing = easing;
+        self
+    }
+
+    /// Updates the pure-integer Q16 easing curve used for subsequent frames.
+    #[inline]
+    pub fn set_easing(&mut self, easing: FixedEasing) {
+        self.easing = easing;
+    }
+
+    /// Enables or disables zero-initial-lag mode (default: `false`).
+    ///
+    /// When enabled, the first `next(now, false)` after capture advances immediately by one
+    /// `period` instead of stalling at `phase = 0` for the first frame interval.
+    #[inline]
+    #[must_use]
+    pub fn with_zero_initial_lag(mut self, enabled: bool) -> Self {
+        self.zero_initial_lag = enabled;
+        self
+    }
+
+    /// Updates zero-initial-lag mode.
+    #[inline]
+    pub fn set_zero_initial_lag(&mut self, enabled: bool) {
+        self.zero_initial_lag = enabled;
+    }
+
+    #[inline]
     pub fn active(&self) -> bool {
         !self.damage.is_empty()
     }
 
-    fn offset(&self, x: i32, y: i32) -> usize {
-        (y - self.bounds.y0) as usize * self.bounds.width() as usize + (x - self.bounds.x0) as usize
+    /// Current blend phase in `0..=256` (`0` = start frame, `256` = settled target frame).
+    #[inline]
+    pub fn phase(&self) -> u32 {
+        self.phase
     }
-    /// Freeze the visible pixels, including an unfinished previous transition.
+
+    /// Active transition duration in caller-defined ticks.
+    #[inline]
+    pub fn duration(&self) -> u32 {
+        self.duration
+    }
+
+    /// Returns `true` when `rect` lies completely inside a primed region during target capture,
+    /// allowing callers to defer flushing unchanged pixels until the immediately following `next()`.
+    #[inline]
+    pub fn can_defer_flush(&self, rect: IRect) -> bool {
+        self.capturing && self.primed && !rect.is_empty() && self.bounds.intersect(rect) == rect
+    }
+
+    #[inline]
+    fn offset_in(bounds: IRect, x: i32, y: i32) -> usize {
+        (y - bounds.y0) as usize * bounds.width() as usize + (x - bounds.x0) as usize
+    }
+
+    #[inline]
+    fn offset(&self, x: i32, y: i32) -> usize {
+        Self::offset_in(self.bounds, x, y)
+    }
+
+    /// Freeze the visible pixels, including an unfinished previous transition, using the default
+    /// duration passed to [`Self::new`].
     pub fn begin(&mut self) {
+        self.begin_with_duration(self.default_duration);
+    }
+
+    /// Freeze the visible pixels and start a transition with an explicit `duration` override
+    /// (for asymmetric press/release timings). Subsequent [`Self::begin`] calls revert to the
+    /// default duration passed to [`Self::new`].
+    pub fn begin_with_duration(&mut self, duration: u32) {
+        self.duration = duration;
         if self.capturing {
             return;
         }
         if let Some(r) = self.damage.union_bounds() {
+            let bounds = self.bounds;
+            let phase = self.phase;
+            let (a, b) = self.cache.as_mut().split_at_mut(self.area);
             for y in r.y0..r.y1 {
-                let start = self.offset(r.x0, y);
-                let (a, b) = self.cache.as_mut().split_at_mut(self.area);
+                let start = Self::offset_in(bounds, r.x0, y);
                 for i in start..start + r.width() as usize {
-                    a[i] = mix_rgb565(a[i], b[i], self.phase);
+                    a[i] = mix_rgb565(a[i], b[i], phase);
                 }
             }
         }
         self.capturing = true;
         self.phase = 0;
     }
+
     /// Capture rendered targets and replace them with the currently visible blend.
     pub fn observe_strip(&mut self, strip: &mut StripBuffer<'_, Rgb565>) {
         let r = strip.rect();
+        if self.bounds.intersect(r).is_empty() {
+            return;
+        }
         for (i, row) in strip
             .pixels_mut()
             .chunks_exact_mut(r.width() as usize)
@@ -84,6 +166,7 @@ impl<B: AsMut<[Rgb565]> + AsRef<[Rgb565]>> RasterFade<B> {
             self.observe(r.x0, r.y0 + i as i32, row);
         }
     }
+
     pub fn observe(&mut self, x: i32, y: i32, pixels: &mut [Rgb565]) {
         let row = self
             .bounds
@@ -100,6 +183,7 @@ impl<B: AsMut<[Rgb565]> + AsRef<[Rgb565]>> RasterFade<B> {
         if !self.capturing && self.damage.is_empty() {
             a.copy_from_slice(src);
             b.copy_from_slice(src);
+            self.primed = true;
             return;
         }
         for (i, p) in src.iter_mut().enumerate() {
@@ -119,8 +203,23 @@ impl<B: AsMut<[Rgb565]> + AsRef<[Rgb565]>> RasterFade<B> {
             }
         }
     }
-    /// End capture and advance once. Repaint the returned rectangle using line().
+
+    #[inline]
+    fn eval_phase(&self, elapsed: u64, duration: u64) -> u32 {
+        if duration == 0 || elapsed >= duration {
+            return 256;
+        }
+        if elapsed == 0 {
+            return 0;
+        }
+        let t_q16 = ((elapsed << 16) / duration) as u32;
+        let eased_q16 = self.easing.at(t_q16);
+        ((eased_q16 + 128) >> 8).min(255)
+    }
+
+    /// End capture and advance once. Repaint the returned rectangle using `line()`.
     pub fn next(&mut self, now: u64, finish: bool) -> Option<IRect> {
+        let first_tick = self.capturing;
         if self.capturing {
             self.capturing = false;
             self.start = now;
@@ -128,15 +227,25 @@ impl<B: AsMut<[Rgb565]> + AsRef<[Rgb565]>> RasterFade<B> {
         }
         let r = self.damage.union_bounds()?;
         let duration = self.duration as u64;
-        let elapsed = now.saturating_sub(self.start);
-        let phase = if finish || elapsed >= duration {
+        let lead = if self.zero_initial_lag {
+            self.period as u64
+        } else {
+            0
+        };
+        let elapsed = if first_tick {
+            lead
+        } else {
+            now.saturating_sub(self.start).saturating_add(lead)
+        };
+        let phase = if finish || duration == 0 || elapsed >= duration {
             256
         } else {
-            if now.saturating_sub(self.last) < self.period as u64 {
+            if !(first_tick && self.zero_initial_lag)
+                && now.saturating_sub(self.last) < self.period as u64
+            {
                 return None;
             }
-            let left = ((duration - elapsed) * 256 / duration) as u32;
-            256 - (left * left).div_ceil(256)
+            self.eval_phase(elapsed, duration)
         };
         self.last = now;
         if phase == self.phase {
@@ -145,15 +254,17 @@ impl<B: AsMut<[Rgb565]> + AsRef<[Rgb565]>> RasterFade<B> {
         self.phase = phase;
         if phase == 256 {
             self.damage.clear();
+            let bounds = self.bounds;
+            let (a, b) = self.cache.as_mut().split_at_mut(self.area);
             for y in r.y0..r.y1 {
-                let start = self.offset(r.x0, y);
+                let start = Self::offset_in(bounds, r.x0, y);
                 let row = start..start + r.width() as usize;
-                let (a, b) = self.cache.as_mut().split_at_mut(self.area);
                 a[row.clone()].copy_from_slice(&b[row]);
             }
         }
         Some(r)
     }
+
     /// Write one in-bounds span of the current frame.
     pub fn line(&self, x: i32, y: i32, dst: &mut [Rgb565]) {
         assert!(self.bounds.contains(x, y) && dst.len() <= (self.bounds.x1 - x) as usize);
@@ -480,6 +591,184 @@ mod tests {
         instant.observe(3, 2, &mut [white]);
         assert_eq!(instant.next(0, false), Some(IRect::new(3, 2, 1, 1)));
         assert!(!instant.active());
+    }
+
+    #[test]
+    fn raster_fade_asymmetric_cubic_out_zero_initial_lag_and_exact_endpoints() {
+        let bounds = IRect::new(10, 20, 4, 2);
+        let default_dur = 55_000u32;
+        let press_dur = 50_000u32;
+        let release_dur = 155_000u32;
+        let period = 8_000u32;
+        let mut f = RasterFade::new(bounds, [Rgb565(0); 16], default_dur, period)
+            .unwrap()
+            .with_easing(FixedEasing::CubicOut)
+            .with_zero_initial_lag(true);
+        assert_eq!(f.duration(), default_dur);
+        assert_eq!(f.phase(), 256);
+
+        // Press: asymmetric short duration (50ms) with immediate first-frame progress.
+        f.begin_with_duration(press_dur);
+        assert_eq!(f.duration(), press_dur);
+        assert_eq!(f.phase(), 0);
+        let mut px = [Rgb565(0xffff)];
+        f.observe(11, 21, &mut px);
+        assert_eq!(px[0], Rgb565(0));
+
+        // Zero initial lag: first next(0, false) immediately steps by lead = period (8ms).
+        assert_eq!(f.next(0, false), Some(IRect::new(11, 21, 1, 1)));
+        let press_first_phase = f.phase();
+        assert!(
+            (96..=112).contains(&press_first_phase),
+            "expected ~41% initial cubic-out press snap, got {press_first_phase}/256"
+        );
+        assert!(f.active());
+
+        // Throttled within period.
+        assert_eq!(f.next(period as u64 - 1, false), None);
+
+        // Completes cleanly at press_dur - period with exact target endpoint.
+        assert_eq!(
+            f.next((press_dur - period) as u64, false),
+            Some(IRect::new(11, 21, 1, 1))
+        );
+        assert_eq!(f.phase(), 256);
+        assert!(!f.active());
+        f.line(11, 21, &mut px);
+        assert_eq!(px[0], Rgb565(0xffff));
+
+        // Release: asymmetric longer duration (155ms) has gentler initial step and is still active at 50ms.
+        f.begin_with_duration(release_dur);
+        assert_eq!(f.duration(), release_dur);
+        px[0] = Rgb565(0);
+        f.observe(11, 21, &mut px);
+        assert_eq!(px[0], Rgb565(0xffff));
+
+        assert_eq!(f.next(100_000, false), Some(IRect::new(11, 21, 1, 1)));
+        let release_first_phase = f.phase();
+        assert!(
+            release_first_phase >= 32 && release_first_phase < press_first_phase,
+            "expected gentler initial release step, got {release_first_phase}/256"
+        );
+        assert_eq!(
+            f.next(100_000 + press_dur as u64, false),
+            Some(IRect::new(11, 21, 1, 1))
+        );
+        assert!(f.active(), "release must still be animating at 50ms");
+        assert!(f.phase() < 256);
+
+        assert_eq!(
+            f.next(100_000 + (release_dur - period) as u64, false),
+            Some(IRect::new(11, 21, 1, 1))
+        );
+        assert_eq!(f.phase(), 256);
+        assert!(!f.active());
+        f.line(11, 21, &mut px);
+        assert_eq!(px[0], Rgb565(0));
+
+        // Calling begin() reverts duration back to default_duration.
+        f.begin();
+        assert_eq!(f.duration(), default_dur);
+        assert_eq!(f.next(300_000, false), None);
+
+        // Runtime setters toggle easing and zero_initial_lag.
+        f.set_easing(FixedEasing::Linear);
+        f.set_zero_initial_lag(false);
+        f.begin();
+        px[0] = Rgb565(0xffff);
+        f.observe(11, 21, &mut px);
+        assert_eq!(f.next(400_000, false), None);
+        assert_eq!(f.phase(), 0);
+        assert_eq!(
+            f.next(400_000 + default_dur as u64 / 2, false),
+            Some(IRect::new(11, 21, 1, 1))
+        );
+        assert!((127..=129).contains(&f.phase()));
+        assert_eq!(f.next(400_000 + default_dur as u64, false), Some(IRect::new(11, 21, 1, 1)));
+        assert_eq!(f.phase(), 256);
+        assert!(!f.active());
+    }
+
+    #[test]
+    fn raster_fade_can_defer_flush_boundaries() {
+        let bounds = IRect::new(186, 144, 82, 80);
+        let inner = IRect::new(186, 144, 47, 42);
+        let partial_outside = IRect::new(180, 144, 47, 42);
+        let full_screen = IRect::new(0, 0, 284, 240);
+        let mut f = RasterFade::new(bounds, [Rgb565(0); 82 * 80 * 2], 50_000, 8_000)
+            .unwrap()
+            .with_easing(FixedEasing::CubicOut)
+            .with_zero_initial_lag(true);
+
+        // Unprimed -> never defer even while capturing inside bounds.
+        f.begin_with_duration(50_000);
+        assert!(!f.can_defer_flush(inner));
+        assert!(!f.can_defer_flush(IRect::EMPTY));
+        assert_eq!(f.next(0, false), None);
+
+        // Prime via idle non-capturing observe -> still false because not capturing.
+        let mut seed = [Rgb565(0x1234); 4];
+        f.observe(186, 144, &mut seed);
+        assert!(!f.can_defer_flush(inner));
+
+        // Primed + capturing: inside bounds -> true; empty / spanning outside -> false.
+        f.begin_with_duration(50_000);
+        assert!(f.can_defer_flush(inner));
+        assert!(f.can_defer_flush(bounds));
+        assert!(!f.can_defer_flush(IRect::EMPTY));
+        assert!(!f.can_defer_flush(partial_outside));
+        assert!(!f.can_defer_flush(full_screen));
+
+        // Post-capture (after next() clears capturing) -> false.
+        f.observe(186, 144, &mut [Rgb565(0xffff)]);
+        assert!(f.next(10, false).is_some());
+        assert!(!f.can_defer_flush(inner));
+    }
+
+    #[test]
+    fn raster_fade_rapid_mid_flight_reversal_has_no_jump() {
+        let bounds = IRect::new(0, 0, 4, 2);
+        let mut f = RasterFade::new(bounds, [Rgb565(0); 16], 100, 10)
+            .unwrap()
+            .with_easing(FixedEasing::CubicOut)
+            .with_zero_initial_lag(true);
+
+        // Prime baseline to black.
+        let mut row = [Rgb565(0); 4];
+        f.observe(0, 0, &mut row);
+
+        // Start fast press toward white.
+        f.begin_with_duration(50);
+        row[1] = Rgb565(0xffff);
+        f.observe(0, 0, &mut row);
+        assert_eq!(row[1], Rgb565(0));
+
+        assert!(f.next(0, false).is_some());
+        assert!(f.next(10, false).is_some());
+        let mut mid = [Rgb565(0)];
+        f.line(1, 0, &mut mid);
+        assert_ne!(mid[0], Rgb565(0));
+        assert_ne!(mid[0], Rgb565(0xffff));
+
+        // Rapid mid-flight reversal to black: observed pixel must equal exact visible mid-blend.
+        f.begin_with_duration(155);
+        let mut rev = [Rgb565(0)];
+        f.observe(1, 0, &mut rev);
+        assert_eq!(rev[0], mid[0], "reversal must freeze visible pixel without jump");
+
+        // Immediate rebound step moves smoothly toward black.
+        assert!(f.next(10, false).is_some());
+        let mut stepped = [Rgb565(0)];
+        f.line(1, 0, &mut stepped);
+        assert!(stepped[0].0 < mid[0].0);
+        assert!(f.active());
+
+        // Forced finish aligns exactly with target endpoint.
+        assert!(f.next(15, true).is_some());
+        f.line(1, 0, &mut stepped);
+        assert_eq!(stepped[0], Rgb565(0));
+        assert_eq!(f.phase(), 256);
+        assert!(!f.active());
     }
     #[test]
     fn skipped_rings_cover_offset_view_once() {
