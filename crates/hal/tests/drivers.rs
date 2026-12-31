@@ -967,4 +967,164 @@ mod dma {
         assert_eq!(res2, Err(HalError::Bus("spi_init_failed")));
         assert_eq!(*log_err2.borrow(), vec!["sck_high", "step2_err"]);
     }
+
+    #[test]
+    fn st7789_dma_chunk_split_preserves_window_order_across_limits() {
+        use core::convert::Infallible;
+        use embedded_hal::digital::{ErrorType as PinErr, OutputPin};
+        use ravomio_hal::{AsyncSpiDma, DmaDispatch, St7789Config, St7789Dma};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Clone, Default)]
+        struct DcState(Rc<RefCell<bool>>);
+        struct TrackedDc(DcState);
+        impl PinErr for TrackedDc {
+            type Error = Infallible;
+        }
+        impl OutputPin for TrackedDc {
+            fn set_low(&mut self) -> Result<(), Self::Error> {
+                *self.0.0.borrow_mut() = false;
+                Ok(())
+            }
+            fn set_high(&mut self) -> Result<(), Self::Error> {
+                *self.0.0.borrow_mut() = true;
+                Ok(())
+            }
+        }
+
+        struct SegmentRecordingDma {
+            dc: DcState,
+            cmds: Vec<u8>,
+            wire_data: Vec<u8>,
+            fifo_segments: usize,
+            dma_segments: usize,
+            waits: usize,
+            busy: bool,
+        }
+
+        impl SegmentRecordingDma {
+            fn new(dc: DcState) -> Self {
+                Self {
+                    dc,
+                    cmds: Vec::new(),
+                    wire_data: Vec::new(),
+                    fifo_segments: 0,
+                    dma_segments: 0,
+                    waits: 0,
+                    busy: false,
+                }
+            }
+
+            fn reset_window_stats(&mut self) {
+                self.cmds.clear();
+                self.wire_data.clear();
+                self.fifo_segments = 0;
+                self.dma_segments = 0;
+                self.waits = 0;
+            }
+        }
+
+        impl AsyncSpiDma for SegmentRecordingDma {
+            type Error = Infallible;
+
+            fn write_blocking(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+                assert!(!self.busy, "blocking write while DMA is still active");
+                if *self.dc.0.borrow() {
+                    self.wire_data.extend_from_slice(bytes);
+                    if self.cmds.last() == Some(&0x2C) {
+                        self.fifo_segments += 1;
+                    }
+                } else {
+                    self.cmds.extend_from_slice(bytes);
+                }
+                Ok(())
+            }
+
+            fn start_dma_rgb565_be(&mut self, pixels: &[Rgb565]) -> Result<(), Self::Error> {
+                assert!(!self.busy);
+                assert!(*self.dc.0.borrow());
+                self.busy = true;
+                self.dma_segments += 1;
+                for px in pixels {
+                    self.wire_data.extend_from_slice(&px.to_be_bytes());
+                }
+                Ok(())
+            }
+
+            fn start_dma_tx(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+                assert!(!self.busy);
+                assert!(*self.dc.0.borrow());
+                self.busy = true;
+                self.dma_segments += 1;
+                self.wire_data.extend_from_slice(bytes);
+                Ok(())
+            }
+
+            fn wait_dma_idle(&mut self) -> Result<(), Self::Error> {
+                self.busy = false;
+                self.waits += 1;
+                Ok(())
+            }
+        }
+
+        // Single-transfer DMA buffer capacity: 40 pixels = 80 bytes.
+        const CAP_PX: usize = 40;
+        let dc = DcState::default();
+        let mut drv = St7789Dma::without_rst(
+            SegmentRecordingDma::new(dc.clone()),
+            TrackedDc(dc),
+            St7789Config::catcat_284x240(),
+        );
+        let mut dma_buf = [0u8; CAP_PX * 2];
+
+        // (name, width, height, expected_dma_segments, expected_fifo_segments, expected_waits, expected_last)
+        let cases = [
+            ("limit_minus_1", 39, 1, 1, 0, 0, DmaDispatch::AsyncDma),
+            ("limit_exact", 40, 1, 1, 0, 0, DmaDispatch::AsyncDma),
+            ("limit_plus_1", 41, 1, 1, 1, 1, DmaDispatch::DirectFifo),
+            ("exact_multiple_3x", 40, 3, 3, 0, 2, DmaDispatch::AsyncDma),
+            ("short_tail_1px", 81, 1, 2, 1, 2, DmaDispatch::DirectFifo),
+            ("multirow_span_15x7", 15, 7, 2, 1, 2, DmaDispatch::DirectFifo),
+        ];
+
+        for (name, w, h, exp_dma, exp_fifo, exp_waits, exp_last) in cases {
+            drv.bus_mut().reset_window_stats();
+            let rect = IRect::new(4, 8, w, h);
+            let clipped = drv.begin_window(rect).unwrap();
+            assert_eq!(clipped, rect, "{name}: unexpected clip");
+
+            let count = (w * h) as usize;
+            let pixels: Vec<Rgb565> = (0..count)
+                .map(|i| Rgb565((0x5000u16).wrapping_add(i as u16)))
+                .collect();
+
+            let last = drv.write_dma_strip(&pixels, &mut dma_buf).unwrap();
+            assert_eq!(last, exp_last, "{name}: unexpected final dispatch");
+            if last.is_dma_in_flight() {
+                drv.wait_dma_idle().unwrap();
+            }
+
+            let bus = drv.bus_mut();
+            // Exactly ONE CASET + RASET + RAMWR header, zero window re-opens.
+            assert_eq!(bus.cmds, vec![0x2A, 0x2B, 0x2C], "{name}: window reopened");
+            assert_eq!(bus.dma_segments, exp_dma, "{name}: dma segment count");
+            assert_eq!(bus.fifo_segments, exp_fifo, "{name}: fifo segment count");
+            assert_eq!(
+                bus.waits,
+                exp_waits + usize::from(exp_last.is_dma_in_flight()),
+                "{name}: wait count"
+            );
+            assert!(!bus.busy, "{name}: bus left busy");
+
+            // Verify zero dropped bytes and exact big-endian pixel ordering.
+            let payload = &bus.wire_data[8..];
+            assert_eq!(payload.len(), count * 2, "{name}: byte length mismatch");
+            let mut expected = Vec::with_capacity(count * 2);
+            for px in &pixels {
+                expected.extend_from_slice(&px.to_be_bytes());
+            }
+            assert_eq!(payload, expected.as_slice(), "{name}: pixel order mismatch");
+        }
+    }
 }
