@@ -905,3 +905,5 @@ pub mod inspector;
 pub mod frame_atlas;
 
 pub mod sensor_snapshot;
+
+pub mod clock_sync;
