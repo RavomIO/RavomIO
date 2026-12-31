@@ -826,3 +826,5 @@ pub mod present_eval;
 pub mod lifecycle;
 
 pub mod strip_buffer_sim;
+
+pub mod image_cost;
