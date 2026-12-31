@@ -968,3 +968,245 @@ mod dma {
         assert_eq!(*log_err2.borrow(), vec!["sck_high", "step2_err"]);
     }
 }
+
+/// Reproducible host-side GPIO keypad bounce & debounce trace verification (Issue #55).
+///
+/// NOTE: All latencies measured here use a simulated monotonic clock (`SimClock`) in host tests.
+/// Real board-level measurements (e.g. STM32/ESP32 contact bounce duration and ISR jitter) must
+/// be tracked separately on hardware.
+mod gpio_debounce_trace_tests {
+    use super::*;
+    use embedded_hal::digital::{Error as PinError, ErrorKind, ErrorType, InputPin};
+    use ravomio_hal::{GpioKeypad, KeypadPinError};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct SimPinError;
+
+    impl PinError for SimPinError {
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct SimPinState {
+        high: bool,
+        fail: bool,
+    }
+
+    #[derive(Clone)]
+    struct SimPin(Rc<RefCell<SimPinState>>);
+
+    impl SimPin {
+        fn new_high() -> Self {
+            Self(Rc::new(RefCell::new(SimPinState {
+                high: true,
+                fail: false,
+            })))
+        }
+
+        fn set_high(&self, high: bool) {
+            self.0.borrow_mut().high = high;
+        }
+
+        fn set_fail(&self, fail: bool) {
+            self.0.borrow_mut().fail = fail;
+        }
+    }
+
+    impl ErrorType for SimPin {
+        type Error = SimPinError;
+    }
+
+    impl InputPin for SimPin {
+        fn is_high(&mut self) -> Result<bool, Self::Error> {
+            let s = self.0.borrow();
+            if s.fail {
+                Err(SimPinError)
+            } else {
+                Ok(s.high)
+            }
+        }
+
+        fn is_low(&mut self) -> Result<bool, Self::Error> {
+            self.is_high().map(|h| !h)
+        }
+    }
+
+    struct SimDebouncePin {
+        raw: SimPin,
+        stable_high: bool,
+        candidate_high: bool,
+        candidate_since_ms: u32,
+        debounce_ms: u32,
+    }
+
+    impl SimDebouncePin {
+        fn new(raw: SimPin, debounce_ms: u32, initial_high: bool) -> Self {
+            Self {
+                raw,
+                stable_high: initial_high,
+                candidate_high: initial_high,
+                candidate_since_ms: 0,
+                debounce_ms,
+            }
+        }
+
+        fn sample(&mut self, now_ms: u32) -> Result<bool, SimPinError> {
+            let level = self.raw.is_high()?;
+            if level != self.candidate_high {
+                self.candidate_high = level;
+                self.candidate_since_ms = now_ms;
+            } else if now_ms.saturating_sub(self.candidate_since_ms) >= self.debounce_ms {
+                self.stable_high = level;
+            }
+            Ok(self.stable_high)
+        }
+    }
+
+    #[test]
+    fn bounce_short_press_and_long_press_produce_exact_single_events() {
+        const DEBOUNCE_MS: u32 = 20;
+
+        let raw_next = SimPin::new_high();
+        let raw_prev = SimPin::new_high();
+        let raw_confirm = SimPin::new_high();
+
+        let filtered_next = SimPin::new_high();
+        let filtered_prev = SimPin::new_high();
+        let filtered_confirm = SimPin::new_high();
+
+        let mut d_next = SimDebouncePin::new(raw_next.clone(), DEBOUNCE_MS, true);
+        let mut kp = GpioKeypad::new_active_low(
+            filtered_next.clone(),
+            filtered_prev,
+            filtered_confirm,
+        );
+
+        let mut events: Vec<(u32, PalEvent)> = Vec::new();
+        let press_start_ms = 10u32;
+
+        // Simulate 1ms ticks from t=0..=600ms:
+        // - 0..10ms: idle high
+        // - 10..15ms: mechanical press bounce (alternating low/high)
+        // - 15..500ms: steady low (covers both short press and long hold)
+        // - 500..508ms: mechanical release bounce (alternating high/low)
+        // - 508..600ms: steady high (released)
+        for t in 0..=600u32 {
+            let next_high = match t {
+                0..10 => true,
+                10..15 => (t - 10) % 2 == 1,
+                15..500 => false,
+                500..508 => (t - 500) % 2 == 0,
+                _ => true,
+            };
+            raw_next.set_high(next_high);
+
+            let stable = d_next.sample(t).unwrap();
+            filtered_next.set_high(stable);
+
+            if let Some(ev) = kp.poll_event().unwrap() {
+                events.push((t, ev));
+            }
+        }
+
+        // Exactly one rising-edge event emitted for the entire press+hold+release cycle.
+        assert_eq!(events.len(), 1);
+        let (event_t, event) = events[0];
+        assert_eq!(event, PalEvent::FocusNext);
+        // Steady low started at t=14ms (last bounce high at t=13ms); with 20ms threshold,
+        // first event fires at t=34ms (latency from press_start = 24ms, from steady = 20ms).
+        assert_eq!(event_t, 34);
+        assert_eq!(event_t - press_start_ms, 24);
+
+        // No stuck key: a second clean press after release triggers exactly once again.
+        raw_prev.set_high(true);
+        raw_confirm.set_high(true);
+        filtered_next.set_high(false);
+        assert_eq!(kp.poll_event().unwrap(), Some(PalEvent::FocusNext));
+        assert_eq!(kp.poll_event().unwrap(), None);
+        filtered_next.set_high(true);
+        assert_eq!(kp.poll_event().unwrap(), None);
+    }
+
+    #[test]
+    fn simultaneous_multi_key_changes_queue_in_order_without_stuck_keys() {
+        let next = SimPin::new_high();
+        let prev = SimPin::new_high();
+        let confirm = SimPin::new_high();
+
+        let mut kp = GpioKeypad::new_active_low(next.clone(), prev.clone(), confirm.clone());
+
+        // All three buttons pressed simultaneously.
+        next.set_high(false);
+        prev.set_high(false);
+        confirm.set_high(false);
+
+        assert_eq!(kp.poll_event().unwrap(), Some(PalEvent::FocusNext));
+        assert_eq!(kp.poll_event().unwrap(), Some(PalEvent::FocusPrev));
+        assert_eq!(kp.poll_event().unwrap(), Some(PalEvent::Confirm));
+        assert_eq!(kp.poll_event().unwrap(), None);
+
+        // Release all three and verify no stuck keys on re-press.
+        next.set_high(true);
+        prev.set_high(true);
+        confirm.set_high(true);
+        assert_eq!(kp.poll_event().unwrap(), None);
+
+        prev.set_high(false);
+        assert_eq!(kp.poll_event().unwrap(), Some(PalEvent::FocusPrev));
+        assert_eq!(kp.poll_event().unwrap(), None);
+    }
+
+    #[test]
+    fn debounce_threshold_boundary_rejects_below_and_accepts_at_threshold() {
+        const DEBOUNCE_MS: u32 = 20;
+
+        let raw = SimPin::new_high();
+        let mut debouncer = SimDebouncePin::new(raw.clone(), DEBOUNCE_MS, true);
+
+        // Initial sample at t=0 establishes idle high.
+        assert!(debouncer.sample(0).unwrap());
+
+        // Edge falls low at t=10ms.
+        raw.set_high(false);
+        assert!(debouncer.sample(10).unwrap());
+
+        // At debounce_ms - 1 (t=29ms): must NOT accept yet.
+        assert!(debouncer.sample(10 + DEBOUNCE_MS - 1).unwrap());
+
+        // At exact debounce_ms (t=30ms): must accept (latency = 20ms).
+        assert!(!debouncer.sample(10 + DEBOUNCE_MS).unwrap());
+    }
+
+    #[test]
+    fn gpio_keypad_recovers_from_transient_pin_errors_without_corrupting_state() {
+        let next = SimPin::new_high();
+        let prev = SimPin::new_high();
+        let confirm = SimPin::new_high();
+
+        let mut kp = GpioKeypad::new_active_low(next.clone(), prev.clone(), confirm.clone());
+
+        // Inject transient error on each pin in turn.
+        next.set_fail(true);
+        assert_eq!(kp.poll_event(), Err(KeypadPinError::NextPin));
+        next.set_fail(false);
+
+        prev.set_fail(true);
+        assert_eq!(kp.poll_event(), Err(KeypadPinError::PrevPin));
+        prev.set_fail(false);
+
+        confirm.set_fail(true);
+        assert_eq!(kp.poll_event(), Err(KeypadPinError::ConfirmPin));
+        confirm.set_fail(false);
+
+        // Keypad immediately resumes normal operation with no corrupted held_mask.
+        next.set_high(false);
+        assert_eq!(kp.poll_event().unwrap(), Some(PalEvent::FocusNext));
+        assert_eq!(kp.poll_event().unwrap(), None);
+        next.set_high(true);
+        assert_eq!(kp.poll_event().unwrap(), None);
+    }
+}
