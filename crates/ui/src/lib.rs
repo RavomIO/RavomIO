@@ -16,6 +16,7 @@ pub mod icon;
 pub mod icons;
 pub mod image_decoder;
 pub mod motion;
+pub mod page_handle;
 pub mod pal;
 pub mod pixel;
 pub mod quality;
@@ -62,6 +63,7 @@ pub use motion::{
     FixedTransition, Glide, Motion, Q16_ONE, RasterFade, Transition, WipeDirection, WipeStep,
     apply_soft_leading_edge, lerp_i32_q16, mix_rgb565, q16_mul,
 };
+pub use page_handle::{PageHandle, PageReceiptError, PageRef, PageRequest, PageTable};
 pub use pal::{
     AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
     InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
