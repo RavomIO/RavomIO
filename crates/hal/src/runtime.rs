@@ -438,6 +438,143 @@ impl FramePacer {
     }
 }
 
+/// Reason a cooperative input-or-timer wait resumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum WakeReason {
+    /// An input event was pending and consumed exactly once.
+    Input,
+    /// The timer branch became ready with no pending input event.
+    Timer,
+}
+
+/// Lossless single-consumer handoff between input events and timer wakeups.
+///
+/// Uses the standard **check → register → re-check** protocol to eliminate the
+/// lost-wakeup race between inspecting the pending flag and registering a
+/// [`core::task::Waker`]:
+/// 1. Check and consume pending input before touching the waker.
+/// 2. Register the current task's waker.
+/// 3. Re-check pending input so an event arriving during registration is still
+///    returned immediately without waiting for the next timer tick.
+///
+/// When the input branch wins and cancels a timer branch, any subsequent input
+/// event remains owned by this handoff and is never dropped.
+///
+/// Intended for single-thread cooperative executors (such as Embassy's thread
+/// executor). Uses `Cell`/`RefCell`-style interior mutability with zero `unsafe`
+/// and zero heap allocation.
+pub struct WakeupHandoff {
+    pending: core::cell::Cell<bool>,
+    waker: core::cell::RefCell<Option<core::task::Waker>>,
+}
+
+impl Default for WakeupHandoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakeupHandoff {
+    /// Creates an empty handoff with no pending input and no registered waker.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            pending: core::cell::Cell::new(false),
+            waker: core::cell::RefCell::new(None),
+        }
+    }
+
+    /// Returns `true` if an input event is currently pending consumption.
+    #[inline]
+    pub fn has_pending_input(&self) -> bool {
+        self.pending.get()
+    }
+
+    /// Records a pending input event and wakes the registered waker, if any.
+    ///
+    /// Returns `true` if a registered waker was woken immediately.
+    pub fn notify_input(&self) -> bool {
+        self.pending.set(true);
+        let waker = self.waker.borrow_mut().take();
+        if let Some(waker) = waker {
+            waker.wake();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears and returns the pending input flag.
+    #[inline]
+    pub fn take_input(&self) -> bool {
+        self.pending.replace(false)
+    }
+
+    /// Registers or refreshes the consumer task's waker without redundant clones.
+    pub fn register_waker(&self, waker: &core::task::Waker) {
+        let mut slot = self.waker.borrow_mut();
+        if let Some(existing) = slot.as_ref()
+            && existing.will_wake(waker)
+        {
+            return;
+        }
+        *slot = Some(waker.clone());
+    }
+
+    /// Clears any registered waker (for example when a wait future is cancelled).
+    #[inline]
+    pub fn clear_waker(&self) {
+        *self.waker.borrow_mut() = None;
+    }
+
+    /// Polls for either a pending input event or a ready timer branch.
+    ///
+    /// Input always takes precedence so cancelling the timer branch never drops
+    /// a concurrently queued input event.
+    pub fn poll_input_or_timer(
+        &self,
+        cx: &mut core::task::Context<'_>,
+        timer_ready: bool,
+    ) -> core::task::Poll<WakeReason> {
+        self.poll_input_or_timer_with_hook(cx, timer_ready, || {})
+    }
+
+    /// Same as [`Self::poll_input_or_timer`], with a hook executed right before
+    /// waker registration so deterministic tests can inject events inside the
+    /// check-to-register race window.
+    pub fn poll_input_or_timer_with_hook(
+        &self,
+        cx: &mut core::task::Context<'_>,
+        timer_ready: bool,
+        before_register: impl FnOnce(),
+    ) -> core::task::Poll<WakeReason> {
+        // 1. Check before registering waker.
+        if self.take_input() {
+            self.clear_waker();
+            return core::task::Poll::Ready(WakeReason::Input);
+        }
+
+        // 2. Register waker (hook allows deterministic race injection in tests).
+        before_register();
+        self.register_waker(cx.waker());
+
+        // 3. Re-check after registering waker to close the lost-wakeup window.
+        if self.take_input() {
+            self.clear_waker();
+            return core::task::Poll::Ready(WakeReason::Input);
+        }
+
+        // 4. Only now fall back to the timer branch or suspend.
+        if timer_ready {
+            self.clear_waker();
+            core::task::Poll::Ready(WakeReason::Timer)
+        } else {
+            core::task::Poll::Pending
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,5 +897,132 @@ mod tests {
             pacer.schedule(false, persist.remaining_ticks(1_570_000)),
             (FrameMode::Idle, 20_000)
         );
+    }
+
+    #[test]
+    fn wakeup_handoff_before_registration() {
+        let handoff = WakeupHandoff::new();
+        let woken = core::sync::atomic::AtomicUsize::new(0);
+        let waker = flag_waker(&woken);
+        let mut cx = core::task::Context::from_waker(&waker);
+
+        // Event injected before the task ever registers a waker or polls.
+        assert!(!handoff.notify_input());
+        assert!(handoff.has_pending_input());
+
+        assert_eq!(
+            handoff.poll_input_or_timer(&mut cx, false),
+            core::task::Poll::Ready(WakeReason::Input)
+        );
+        // Consumed exactly once; no extra wakeup needed.
+        assert!(!handoff.has_pending_input());
+        assert_eq!(woken.load(core::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            handoff.poll_input_or_timer(&mut cx, false),
+            core::task::Poll::Pending
+        );
+    }
+
+    #[test]
+    fn wakeup_handoff_during_registration() {
+        let handoff = WakeupHandoff::new();
+        let injected = core::sync::atomic::AtomicBool::new(false);
+        let woken = core::sync::atomic::AtomicUsize::new(0);
+        let waker = flag_waker(&woken);
+        let mut cx = core::task::Context::from_waker(&waker);
+
+        // Simulate an event arriving right between the initial queue check and waker registration.
+        let poll = handoff.poll_input_or_timer_with_hook(&mut cx, false, || {
+            if !injected.swap(true, core::sync::atomic::Ordering::SeqCst) {
+                handoff.notify_input();
+            }
+        });
+
+        // Re-check after registration catches it immediately without waiting for timer.
+        assert_eq!(poll, core::task::Poll::Ready(WakeReason::Input));
+        assert!(!handoff.has_pending_input());
+        // Processed exactly once.
+        assert_eq!(
+            handoff.poll_input_or_timer(&mut cx, false),
+            core::task::Poll::Pending
+        );
+    }
+
+    #[test]
+    fn wakeup_handoff_after_suspension() {
+        let handoff = WakeupHandoff::new();
+        let woken = core::sync::atomic::AtomicUsize::new(0);
+        let waker = flag_waker(&woken);
+        let mut cx = core::task::Context::from_waker(&waker);
+
+        // 1. Task enters Pending state with waker registered.
+        assert_eq!(
+            handoff.poll_input_or_timer(&mut cx, false),
+            core::task::Poll::Pending
+        );
+        assert_eq!(woken.load(core::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Event arrives while suspended: waker is immediately notified.
+        assert!(handoff.notify_input());
+        assert_eq!(woken.load(core::sync::atomic::Ordering::SeqCst), 1);
+
+        // 3. Executor re-polls immediately (timer_ready = false) and consumes once.
+        assert_eq!(
+            handoff.poll_input_or_timer(&mut cx, false),
+            core::task::Poll::Ready(WakeReason::Input)
+        );
+        assert!(!handoff.has_pending_input());
+        assert_eq!(
+            handoff.poll_input_or_timer(&mut cx, false),
+            core::task::Poll::Pending
+        );
+    }
+
+    #[test]
+    fn wakeup_handoff_timer_branch_preserves_input_ownership() {
+        let handoff = WakeupHandoff::new();
+        let woken = core::sync::atomic::AtomicUsize::new(0);
+        let waker = flag_waker(&woken);
+        let mut cx = core::task::Context::from_waker(&waker);
+
+        // Timer fires when no input is pending.
+        assert_eq!(
+            handoff.poll_input_or_timer(&mut cx, true),
+            core::task::Poll::Ready(WakeReason::Timer)
+        );
+        assert!(!handoff.has_pending_input());
+
+        // If input is queued concurrently before polling with timer_ready = true,
+        // input wins and timer cancellation does not drop the event.
+        handoff.notify_input();
+        assert_eq!(
+            handoff.poll_input_or_timer(&mut cx, true),
+            core::task::Poll::Ready(WakeReason::Input)
+        );
+        assert!(!handoff.has_pending_input());
+        // Next poll sees the timer only if caller keeps timer_ready = true.
+        assert_eq!(
+            handoff.poll_input_or_timer(&mut cx, true),
+            core::task::Poll::Ready(WakeReason::Timer)
+        );
+    }
+
+    fn flag_waker(flag: &core::sync::atomic::AtomicUsize) -> core::task::Waker {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use core::task::{RawWaker, RawWakerVTable, Waker};
+
+        unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+            RawWaker::new(ptr, &VTABLE)
+        }
+        unsafe fn wake_fn(ptr: *const ()) {
+            let flag = unsafe { &*ptr.cast::<AtomicUsize>() };
+            flag.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe fn drop_fn(_ptr: *const ()) {}
+
+        static VTABLE: RawWakerVTable =
+            RawWakerVTable::new(clone_fn, wake_fn, wake_fn, drop_fn);
+
+        unsafe { Waker::from_raw(RawWaker::new((flag as *const AtomicUsize).cast(), &VTABLE)) }
     }
 }
