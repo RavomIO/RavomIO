@@ -869,3 +869,5 @@ pub mod event_prof;
 pub mod trace_channel;
 
 pub mod fs_gc;
+
+pub mod timeline;
