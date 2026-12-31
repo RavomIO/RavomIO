@@ -261,3 +261,8 @@ pub mod prewarm;
 pub use prewarm::{
     AssetKind, PrewarmItem, PrewarmPlan, PrewarmPolicy, PrewarmRunner, PrewarmStats, StepResult,
 };
+
+pub mod event_queue;
+pub use event_queue::{
+    BoundedEventQueue, EventRecoveryState, InputEvent, KeySnapshot, OverflowFlags,
+};
