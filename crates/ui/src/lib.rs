@@ -295,3 +295,9 @@ pub use trace::{
     FrameTiming, FrameTraceBuffer, LatencySummary, TraceEvent, TraceStage,
     compute_latency_summary, summarize_frame,
 };
+
+pub mod layers;
+pub use layers::{
+    LayerBlendMode, LayerCaps, LayerComposeStats, LayerFallbackReason, LayerFormat, LayerSurface,
+    composite_layers_or_fallback, validate_layers,
+};
