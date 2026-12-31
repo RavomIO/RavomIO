@@ -859,3 +859,5 @@ pub mod pseudo_l10n;
 pub mod designer_undo;
 
 pub mod dep_graph;
+
+pub mod led_lcd_jitter;
