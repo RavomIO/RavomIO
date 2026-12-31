@@ -284,3 +284,8 @@ pub use feedback::{
     FeedbackDispatcher, FeedbackKind, FeedbackPolicy, FeedbackSink, FeedbackStats,
     MAX_INPUT_WAIT_MS, NonBlockingPulse, NullFeedback, PulseSpec,
 };
+
+pub mod post_layout;
+pub use post_layout::{
+    LogicalFramePhase, PostLayoutControl, PostLayoutFlushSummary, PostLayoutId, PostLayoutQueue,
+};
