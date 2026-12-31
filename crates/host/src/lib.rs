@@ -11,6 +11,7 @@
 //! - [`run_window`]: cross-platform Wayland / X11 / Windows / macOS interactive simulator host.
 
 pub mod hot_reload;
+pub mod keyboard;
 #[cfg(target_os = "linux")]
 pub mod linux_fb;
 
@@ -481,6 +482,7 @@ where
         cursor_pos: (f64, f64),
         win_size: (u32, u32),
         show_dirty_overlay: bool,
+        key_tracker: keyboard::KeyStateTracker,
     }
 
     impl<F, K> App<'_, F, K>
@@ -632,11 +634,32 @@ where
                         w.request_redraw();
                     }
                 }
-                WindowEvent::KeyboardInput { event, .. }
-                    if event.state == ElementState::Pressed =>
-                {
-                    match &event.logical_key {
-                        Key::Named(NamedKey::Escape) => {
+                WindowEvent::Focused(false) => {
+                    let _ = self.key_tracker.reconcile_focus_lost();
+                }
+                WindowEvent::Focused(true) => {
+                    let mods = self.key_tracker.modifiers();
+                    let _ = self.key_tracker.reconcile_focus_gained(mods);
+                }
+                WindowEvent::ModifiersChanged(mods) => {
+                    self.key_tracker.on_modifiers_changed(mods.state());
+                }
+                WindowEvent::KeyboardInput { event, .. } => {
+                    let transition = self.key_tracker.on_key_event(
+                        event.physical_key,
+                        event.logical_key,
+                        event.state,
+                        event.repeat,
+                    );
+                    let (logical_key, is_repeat) = match transition {
+                        keyboard::KeyTransition::Press { logical_key } => (logical_key, false),
+                        keyboard::KeyTransition::Repeat { logical_key } => (logical_key, true),
+                        keyboard::KeyTransition::DuplicatePress
+                        | keyboard::KeyTransition::Release { .. }
+                        | keyboard::KeyTransition::SpuriousRelease => return,
+                    };
+                    match &logical_key {
+                        Key::Named(NamedKey::Escape) if !is_repeat => {
                             self.pal.push_event(PalEvent::Quit);
                             event_loop.exit();
                             return;
@@ -653,10 +676,10 @@ where
                         Key::Named(NamedKey::ArrowRight) => {
                             self.pal.push_event(PalEvent::Adjust(4));
                         }
-                        Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                        Key::Named(NamedKey::Enter | NamedKey::Space) if !is_repeat => {
                             self.pal.push_event(PalEvent::Confirm);
                         }
-                        Key::Character(ch) => {
+                        Key::Character(ch) if !is_repeat => {
                             (self.on_key)(ch.as_str(), self.pal, &mut self.show_dirty_overlay);
                         }
                         _ => {}
@@ -685,6 +708,7 @@ where
         cursor_pos: (0.0, 0.0),
         win_size: (720, 520),
         show_dirty_overlay,
+        key_tracker: keyboard::KeyStateTracker::new(),
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
