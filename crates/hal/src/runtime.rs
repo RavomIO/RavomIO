@@ -11,6 +11,8 @@
 //! 3. [`FramePacer`]: active vs. idle dual-cadence loop scheduler that yields at a fine active
 //!    cadence (e.g. 1 ms) during animations so BLE/USB/interrupts never starve, and transitions
 //!    to long idle sleep (or deep-sleep handoff with zero SPI traffic) once settled.
+//! 4. [`OneShotAlarm`] & [`AlarmState`]: optional reprogrammable one-shot hardware alarm
+//!    interface with generation-guarded cancellation and ISR timestamp recording.
 //!
 //! All timestamps and durations use generic caller-chosen `u64` monotonic ticks (typically
 //! microseconds or milliseconds), so every type works identically in both `embassy` async tasks
@@ -438,6 +440,181 @@ impl FramePacer {
     }
 }
 
+/// Recorded one-shot alarm event produced by an ISR or expired-deadline poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct AlarmEvent {
+    /// Generation token associated with the armed deadline.
+    pub generation: u32,
+    /// Monotonic tick timestamp recorded when the alarm fired.
+    pub fired_at: u64,
+    /// Target deadline that was armed for this generation.
+    pub target: u64,
+}
+
+impl AlarmEvent {
+    /// How many ticks after `target` the event was observed (`0` if on time or early).
+    #[inline]
+    pub const fn lateness(self) -> u64 {
+        self.fired_at.saturating_sub(self.target)
+    }
+}
+
+/// Optional hardware one-shot alarm interface for frame deadlines (e.g. ESP32-C3 GPTimer).
+///
+/// Interrupt handlers should only record the fire timestamp and wake the UI loop; UI work stays
+/// outside interrupt context. Hardware without a reprogrammable timer can fall back to
+/// [`FramePacer::next_wait_ticks`] or [`AlarmState::next_wait_ticks`].
+pub trait OneShotAlarm {
+    /// Error type returned by hardware timer operations.
+    type Error;
+
+    /// Programs the hardware alarm to fire once at monotonic tick `deadline`.
+    fn arm(&mut self, deadline: u64) -> Result<(), Self::Error>;
+
+    /// Cancels the currently armed alarm and masks any stale pending event.
+    fn cancel(&mut self) -> Result<(), Self::Error>;
+
+    /// Returns and clears the recorded fire timestamp if an active alarm fired.
+    fn take_fired(&mut self) -> Option<u64>;
+}
+
+/// Generation-guarded one-shot deadline state machine.
+///
+/// - [`Self::arm_earlier`] replaces the active target only if the new deadline is strictly earlier.
+/// - [`Self::replace`] unconditionally moves the deadline (earlier or later) and advances the
+///   generation to mask stale interrupts from prior arms.
+/// - [`Self::cancel`] clears the active target and advances the generation so already-pending
+///   events from older generations are ignored.
+/// - [`Self::on_isr`] only records the timestamp and wakes the UI loop; it performs no UI work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct AlarmState {
+    armed_target: Option<u64>,
+    generation: u32,
+    pending: Option<AlarmEvent>,
+}
+
+impl AlarmState {
+    /// Creates an unarmed alarm state at generation `0`.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            armed_target: None,
+            generation: 0,
+            pending: None,
+        }
+    }
+
+    /// Currently armed deadline, if any.
+    #[inline]
+    pub const fn armed_target(&self) -> Option<u64> {
+        self.armed_target
+    }
+
+    /// Current generation token used to filter stale interrupt events.
+    #[inline]
+    pub const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Returns `true` if a deadline is currently armed.
+    #[inline]
+    pub const fn is_armed(&self) -> bool {
+        self.armed_target.is_some()
+    }
+
+    /// Arms `target` if no deadline is armed or if `target` is strictly earlier than the current
+    /// deadline. Returns `true` when the target was updated.
+    #[inline]
+    pub fn arm_earlier(&mut self, target: u64) -> bool {
+        match self.armed_target {
+            Some(current) if target >= current => false,
+            _ => {
+                self.replace(target);
+                true
+            }
+        }
+    }
+
+    /// Unconditionally replaces the active deadline (earlier or later), clears any stale pending
+    /// event, and returns the new generation token.
+    #[inline]
+    pub fn replace(&mut self, target: u64) -> u32 {
+        self.generation = self.generation.wrapping_add(1);
+        self.armed_target = Some(target);
+        self.pending = None;
+        self.generation
+    }
+
+    /// Cancels the active deadline, masks any pending stale event, and returns the new generation.
+    #[inline]
+    pub fn cancel(&mut self) -> u32 {
+        self.generation = self.generation.wrapping_add(1);
+        self.armed_target = None;
+        self.pending = None;
+        self.generation
+    }
+
+    /// Records a hardware interrupt firing at `fired_at` for `generation`.
+    ///
+    /// Stale or cancelled generations are dropped and return `false`. When accepted, the active
+    /// one-shot target is cleared and the UI loop can retrieve the event via [`Self::poll`].
+    #[inline]
+    pub fn on_isr(&mut self, generation: u32, fired_at: u64) -> bool {
+        let Some(target) = self.armed_target else {
+            return false;
+        };
+        if generation != self.generation {
+            return false;
+        }
+        self.armed_target = None;
+        self.pending = Some(AlarmEvent {
+            generation,
+            fired_at,
+            target,
+        });
+        true
+    }
+
+    /// Retrieves a pending ISR event or fires immediately if the armed deadline has already
+    /// expired (`now >= target`).
+    #[inline]
+    pub fn poll(&mut self, now: u64) -> Option<AlarmEvent> {
+        if let Some(ev) = self.pending.take()
+            && ev.generation == self.generation
+        {
+            return Some(ev);
+        }
+        let target = self.armed_target?;
+        if now >= target {
+            self.armed_target = None;
+            return Some(AlarmEvent {
+                generation: self.generation,
+                fired_at: now,
+                target,
+            });
+        }
+        None
+    }
+
+    /// Computes a capped sleep duration for hardware without a reprogrammable one-shot alarm.
+    #[inline]
+    pub const fn next_wait_ticks(&self, now: u64, fallback_wait_ticks: u64) -> u64 {
+        match self.armed_target {
+            Some(target) => {
+                let remaining = target.saturating_sub(now);
+                if remaining < fallback_wait_ticks {
+                    remaining
+                } else {
+                    fallback_wait_ticks
+                }
+            }
+            None => fallback_wait_ticks,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,5 +937,123 @@ mod tests {
             pacer.schedule(false, persist.remaining_ticks(1_570_000)),
             (FrameMode::Idle, 20_000)
         );
+    }
+
+    #[test]
+    fn oneshot_alarm_retarget_earlier_later_and_cancel_masking() {
+        let mut alarm = AlarmState::new();
+        assert!(!alarm.is_armed());
+        assert_eq!(alarm.armed_target(), None);
+
+        // Initial arm at t = 10_000.
+        assert!(alarm.arm_earlier(10_000));
+        let gen1 = alarm.generation();
+        assert_eq!(alarm.armed_target(), Some(10_000));
+
+        // Later request via arm_earlier keeps the earlier target and generation.
+        assert!(!alarm.arm_earlier(15_000));
+        assert_eq!(alarm.armed_target(), Some(10_000));
+        assert_eq!(alarm.generation(), gen1);
+
+        // Earlier request replaces the target and invalidates gen1.
+        assert!(alarm.arm_earlier(6_000));
+        let gen2 = alarm.generation();
+        assert_ne!(gen2, gen1);
+        assert_eq!(alarm.armed_target(), Some(6_000));
+        assert!(!alarm.on_isr(gen1, 10_000));
+        assert_eq!(alarm.armed_target(), Some(6_000));
+
+        // Unconditional replace can move the deadline later and mask gen2.
+        let gen3 = alarm.replace(20_000);
+        assert_ne!(gen3, gen2);
+        assert!(!alarm.on_isr(gen2, 6_000));
+        assert_eq!(alarm.armed_target(), Some(20_000));
+
+        // Cancel drops any pending event from gen3.
+        assert!(alarm.on_isr(gen3, 20_005));
+        let gen4 = alarm.cancel();
+        assert_ne!(gen4, gen3);
+        assert!(!alarm.is_armed());
+        assert_eq!(alarm.poll(20_010), None);
+        assert!(!alarm.on_isr(gen3, 20_005));
+    }
+
+    #[test]
+    fn oneshot_alarm_expired_same_tick_race_and_counter_boundary() {
+        let mut alarm = AlarmState::new();
+
+        // Already-expired deadline fires immediately on poll with measured lateness.
+        let gen1 = alarm.replace(1_000);
+        let ev = alarm.poll(1_250).expect("expired deadline must fire");
+        assert_eq!(ev.generation, gen1);
+        assert_eq!(ev.target, 1_000);
+        assert_eq!(ev.fired_at, 1_250);
+        assert_eq!(ev.lateness(), 250);
+        assert!(!alarm.is_armed());
+
+        // Same-tick race: ISR fires at exact target tick before poll.
+        let gen2 = alarm.replace(5_000);
+        assert!(alarm.on_isr(gen2, 5_000));
+        // Duplicate ISR for the same one-shot generation is ignored.
+        assert!(!alarm.on_isr(gen2, 5_001));
+        let ev2 = alarm.poll(5_000).expect("same-tick ISR event");
+        assert_eq!(ev2.lateness(), 0);
+        assert_eq!(alarm.poll(5_000), None);
+
+        // Counter boundary at u64::MAX.
+        let gen3 = alarm.replace(u64::MAX);
+        assert_eq!(alarm.poll(u64::MAX - 1), None);
+        let ev3 = alarm.poll(u64::MAX).expect("u64::MAX boundary must fire");
+        assert_eq!(ev3.generation, gen3);
+        assert_eq!(ev3.target, u64::MAX);
+        assert_eq!(ev3.lateness(), 0);
+    }
+
+    #[test]
+    fn oneshot_alarm_vs_fixed_polling_idle_wakes_and_lateness() {
+        // Simulate 100_000 us window with only 3 sparse deadlines.
+        let deadlines = [16_667u64, 52_300u64, 91_000u64];
+        let period = 1_000u64; // 1 ms fixed polling fallback.
+        let window_end = 100_000u64;
+
+        // Fixed-period polling: wakes every 1 ms regardless of idle gaps.
+        let mut poll_wakes = 0u32;
+        let mut poll_max_lateness = 0u64;
+        let mut next_idx = 0usize;
+        let mut t = 0u64;
+        while t <= window_end {
+            poll_wakes += 1;
+            if next_idx < deadlines.len() && t >= deadlines[next_idx] {
+                let late = t.saturating_sub(deadlines[next_idx]);
+                poll_max_lateness = poll_max_lateness.max(late);
+                next_idx += 1;
+            }
+            t += period;
+        }
+
+        // One-shot alarm: wakes only once per deadline with zero polling lateness.
+        let mut alarm = AlarmState::new();
+        let mut oneshot_wakes = 0u32;
+        let mut oneshot_max_lateness = 0u64;
+        for &dl in &deadlines {
+            let generation = alarm.replace(dl);
+            assert!(alarm.on_isr(generation, dl));
+            let ev = alarm.poll(dl).expect("alarm event");
+            oneshot_wakes += 1;
+            oneshot_max_lateness = oneshot_max_lateness.max(ev.lateness());
+        }
+
+        assert_eq!(oneshot_wakes, 3);
+        assert_eq!(oneshot_max_lateness, 0);
+        assert!(poll_wakes > oneshot_wakes * 20);
+        assert!(poll_max_lateness > 0);
+
+        // Fallback wait helper for hardware without OneShotAlarm caps at fallback interval.
+        let _ = alarm.replace(10_000);
+        assert_eq!(alarm.next_wait_ticks(1_000, 16_000), 9_000);
+        assert_eq!(alarm.next_wait_ticks(1_000, 4_000), 4_000);
+        assert_eq!(alarm.next_wait_ticks(12_000, 4_000), 0);
+        let _ = alarm.cancel();
+        assert_eq!(alarm.next_wait_ticks(1_000, 16_000), 16_000);
     }
 }
