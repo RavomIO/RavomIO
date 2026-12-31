@@ -9,6 +9,7 @@ pub mod accel;
 pub mod asset_cache;
 pub mod cjk_fonts;
 pub mod damage;
+pub mod panel_granularity;
 pub mod damage_history;
 pub mod declarative;
 pub mod deferred;
