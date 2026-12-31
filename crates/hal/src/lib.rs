@@ -20,6 +20,7 @@
 #![no_std]
 
 pub mod runtime;
+pub mod stack_hwm;
 
 use core::convert::Infallible;
 use core::fmt;
