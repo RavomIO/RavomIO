@@ -1926,3 +1926,5 @@ mod st7789_init_tests {
     use super::*;
 use core::cell::{Cell, RefCell};
 use embedded_hal::spi::{ErrorType as SpiErrorType, Operation};
+
+pub mod spi_gap_prof;
