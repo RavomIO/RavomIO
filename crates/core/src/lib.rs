@@ -421,3 +421,5 @@ strip_buffer_bytes = 9088
         assert!(catcat_rs.contains("避坑检查清单"));
     }
 }
+
+pub mod asset_arena;

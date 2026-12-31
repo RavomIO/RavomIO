@@ -1,0 +1,428 @@
+//! Asset storage-section and decode-arena placement validation and linker-map generation.
+//!
+//! Inspired by Qt Quick Ultralite's separation of read-only resource storage from runtime
+//! decode/working arenas: large assets can live in external read-only Flash while hot decode
+//! buffers stay in internal SRAM.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Physical memory class for a board-declared region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RegionKind {
+    InternalFlash,
+    ExternalReadOnly,
+    InternalSram,
+    ExternalRam,
+}
+
+/// A named memory region declared by the board capability description.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct MemoryRegion {
+    pub name: String,
+    pub kind: RegionKind,
+    pub base_addr: u64,
+    pub size_bytes: usize,
+    #[serde(default = "default_true")]
+    pub writable: bool,
+    /// Whether the CPU can read/access this region directly (e.g. XIP vs. paged/indirect Flash).
+    #[serde(default = "default_true")]
+    pub direct_access: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl MemoryRegion {
+    /// Creates an internal Flash region (read-only, directly addressable).
+    pub fn internal_flash(name: impl Into<String>, base_addr: u64, size_bytes: usize) -> Self {
+        Self {
+            name: name.into(),
+            kind: RegionKind::InternalFlash,
+            base_addr,
+            size_bytes,
+            writable: false,
+            direct_access: true,
+        }
+    }
+
+    /// Creates an external read-only region (e.g. QSPI XIP Flash or non-XIP storage).
+    pub fn external_readonly(
+        name: impl Into<String>,
+        base_addr: u64,
+        size_bytes: usize,
+        direct_access: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            kind: RegionKind::ExternalReadOnly,
+            base_addr,
+            size_bytes,
+            writable: false,
+            direct_access,
+        }
+    }
+
+    /// Creates an internal SRAM region (writable, directly addressable).
+    pub fn internal_sram(name: impl Into<String>, base_addr: u64, size_bytes: usize) -> Self {
+        Self {
+            name: name.into(),
+            kind: RegionKind::InternalSram,
+            base_addr,
+            size_bytes,
+            writable: true,
+            direct_access: true,
+        }
+    }
+}
+
+/// A single asset entry separating its read-only storage region from its decode working arena.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AssetEntry {
+    pub id: String,
+    /// Source file path used in file-level error diagnostics.
+    pub source_file: String,
+    /// Size of the read-only asset payload in bytes.
+    pub size_bytes: usize,
+    /// Name of the memory region storing the read-only asset data.
+    pub storage_region: String,
+    /// Optional name of the writable memory region used as the runtime decode arena.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_arena: Option<String>,
+    /// Working buffer bytes required inside `decode_arena` when decoding.
+    #[serde(default)]
+    pub decode_arena_bytes: usize,
+}
+
+/// Asset manifest pairing board memory regions with asset placement declarations.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AssetManifest {
+    pub regions: Vec<MemoryRegion>,
+    pub assets: Vec<AssetEntry>,
+}
+
+/// File-level diagnostic returned when asset placement violates region constraints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetError {
+    pub source_file: String,
+    pub asset_id: String,
+    pub field: &'static str,
+    pub message: String,
+}
+
+impl fmt::Display for AssetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: asset `{}` field `{}`: {}",
+            self.source_file, self.asset_id, self.field, self.message
+        )
+    }
+}
+
+impl std::error::Error for AssetError {}
+
+/// Validated placement record for a single asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetPlacement {
+    pub asset_id: String,
+    pub source_file: String,
+    pub storage_region: String,
+    pub storage_offset: usize,
+    pub storage_bytes: usize,
+    pub decode_arena: Option<String>,
+    pub decode_offset: usize,
+    pub decode_bytes: usize,
+}
+
+/// Result of validating an [`AssetManifest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacementReport {
+    pub placements: Vec<AssetPlacement>,
+    pub region_usage: BTreeMap<String, usize>,
+}
+
+impl PlacementReport {
+    /// Generates a deterministic linker-script mapping snippet for all validated assets.
+    pub fn render_linker_map(&self) -> String {
+        let mut out = String::from("/* Generated by ravomio-core asset_arena */\nSECTIONS\n{\n");
+        for p in &self.placements {
+            out.push_str(&format!(
+                "  .ravomio.asset.{} : {{ KEEP(*(.ravomio.asset.{})) }} > {} /* {} bytes @ +0x{:x} from {} */\n",
+                p.asset_id, p.asset_id, p.storage_region, p.storage_bytes, p.storage_offset, p.source_file
+            ));
+            if let Some(arena) = &p.decode_arena
+                && p.decode_bytes > 0
+            {
+                out.push_str(&format!(
+                    "  .ravomio.arena.{} (NOLOAD) : {{ . += {}; }} > {} /* decode arena @ +0x{:x} from {} */\n",
+                    p.asset_id, p.decode_bytes, arena, p.decode_offset, p.source_file
+                ));
+            }
+        }
+        out.push_str("}\n");
+        out
+    }
+}
+
+impl AssetManifest {
+    /// Validates every asset's storage region and decode arena against `self.regions`.
+    pub fn validate(&self) -> Result<PlacementReport, Vec<AssetError>> {
+        let region_map: BTreeMap<&str, &MemoryRegion> = self
+            .regions
+            .iter()
+            .map(|r| (r.name.as_str(), r))
+            .collect();
+
+        let mut region_usage: BTreeMap<String, usize> = self
+            .regions
+            .iter()
+            .map(|r| (r.name.clone(), 0))
+            .collect();
+        let mut placements = Vec::with_capacity(self.assets.len());
+        let mut errors = Vec::new();
+
+        for asset in &self.assets {
+            let mut storage_offset = 0;
+            let mut storage_ok = true;
+
+            match region_map.get(asset.storage_region.as_str()) {
+                None => {
+                    storage_ok = false;
+                    errors.push(AssetError {
+                        source_file: asset.source_file.clone(),
+                        asset_id: asset.id.clone(),
+                        field: "storage_region",
+                        message: format!("region `{}` does not exist", asset.storage_region),
+                    });
+                }
+                Some(region) => {
+                    if !region.direct_access {
+                        storage_ok = false;
+                        errors.push(AssetError {
+                            source_file: asset.source_file.clone(),
+                            asset_id: asset.id.clone(),
+                            field: "storage_region",
+                            message: format!(
+                                "region `{}` does not allow direct CPU access",
+                                region.name
+                            ),
+                        });
+                    } else {
+                        let used = region_usage.get(&region.name).copied().unwrap_or(0);
+                        let next = used.saturating_add(asset.size_bytes);
+                        if next > region.size_bytes {
+                            storage_ok = false;
+                            errors.push(AssetError {
+                                source_file: asset.source_file.clone(),
+                                asset_id: asset.id.clone(),
+                                field: "storage_region",
+                                message: format!(
+                                    "region `{}` overflow: {} + {} > {} bytes",
+                                    region.name, used, asset.size_bytes, region.size_bytes
+                                ),
+                            });
+                        } else {
+                            storage_offset = used;
+                            region_usage.insert(region.name.clone(), next);
+                        }
+                    }
+                }
+            }
+
+            let mut decode_offset = 0;
+            let mut arena_ok = true;
+
+            if let Some(arena_name) = &asset.decode_arena {
+                match region_map.get(arena_name.as_str()) {
+                    None => {
+                        arena_ok = false;
+                        errors.push(AssetError {
+                            source_file: asset.source_file.clone(),
+                            asset_id: asset.id.clone(),
+                            field: "decode_arena",
+                            message: format!("region `{arena_name}` does not exist"),
+                        });
+                    }
+                    Some(region) => {
+                        if !region.direct_access {
+                            arena_ok = false;
+                            errors.push(AssetError {
+                                source_file: asset.source_file.clone(),
+                                asset_id: asset.id.clone(),
+                                field: "decode_arena",
+                                message: format!(
+                                    "region `{}` does not allow direct CPU access",
+                                    region.name
+                                ),
+                            });
+                        } else if !region.writable {
+                            arena_ok = false;
+                            errors.push(AssetError {
+                                source_file: asset.source_file.clone(),
+                                asset_id: asset.id.clone(),
+                                field: "decode_arena",
+                                message: format!(
+                                    "region `{}` is read-only and cannot be used as decode arena",
+                                    region.name
+                                ),
+                            });
+                        } else {
+                            let used = region_usage.get(&region.name).copied().unwrap_or(0);
+                            let next = used.saturating_add(asset.decode_arena_bytes);
+                            if next > region.size_bytes {
+                                arena_ok = false;
+                                errors.push(AssetError {
+                                    source_file: asset.source_file.clone(),
+                                    asset_id: asset.id.clone(),
+                                    field: "decode_arena",
+                                    message: format!(
+                                        "region `{}` overflow: {} + {} > {} bytes",
+                                        region.name,
+                                        used,
+                                        asset.decode_arena_bytes,
+                                        region.size_bytes
+                                    ),
+                                });
+                            } else {
+                                decode_offset = used;
+                                region_usage.insert(region.name.clone(), next);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if storage_ok && arena_ok {
+                placements.push(AssetPlacement {
+                    asset_id: asset.id.clone(),
+                    source_file: asset.source_file.clone(),
+                    storage_region: asset.storage_region.clone(),
+                    storage_offset,
+                    storage_bytes: asset.size_bytes,
+                    decode_arena: asset.decode_arena.clone(),
+                    decode_offset,
+                    decode_bytes: asset.decode_arena_bytes,
+                });
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(PlacementReport {
+                placements,
+                region_usage,
+            })
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_regions() -> Vec<MemoryRegion> {
+        vec![
+            MemoryRegion::internal_flash("FLASH", 0x0800_0000, 128 * 1024),
+            MemoryRegion::external_readonly("EXT_RO", 0x9000_0000, 1024 * 1024, true),
+            MemoryRegion::external_readonly("EXT_NO_XIP", 0xA000_0000, 1024 * 1024, false),
+            MemoryRegion::internal_sram("SRAM", 0x2000_0000, 64 * 1024),
+        ]
+    }
+
+    #[test]
+    fn valid_three_region_combinations_generate_linker_map() {
+        let manifest = AssetManifest {
+            regions: sample_regions(),
+            assets: vec![
+                // 1. Internal Flash read-only + Internal SRAM decode arena
+                AssetEntry {
+                    id: "icon_home".into(),
+                    source_file: "assets/icons/home.png".into(),
+                    size_bytes: 2048,
+                    storage_region: "FLASH".into(),
+                    decode_arena: Some("SRAM".into()),
+                    decode_arena_bytes: 4096,
+                },
+                // 2. External read-only Flash + Internal SRAM decode arena
+                AssetEntry {
+                    id: "wallpaper".into(),
+                    source_file: "assets/bg/wallpaper.png".into(),
+                    size_bytes: 256 * 1024,
+                    storage_region: "EXT_RO".into(),
+                    decode_arena: Some("SRAM".into()),
+                    decode_arena_bytes: 16 * 1024,
+                },
+                // 3. Internal Flash read-only only (no decode arena)
+                AssetEntry {
+                    id: "font_5x7".into(),
+                    source_file: "assets/fonts/font_5x7.bin".into(),
+                    size_bytes: 1024,
+                    storage_region: "FLASH".into(),
+                    decode_arena: None,
+                    decode_arena_bytes: 0,
+                },
+            ],
+        };
+
+        let report = manifest.validate().expect("manifest should be valid");
+        assert_eq!(report.region_usage["FLASH"], 3072);
+        assert_eq!(report.region_usage["EXT_RO"], 256 * 1024);
+        assert_eq!(report.region_usage["SRAM"], 4096 + 16 * 1024);
+
+        let map = report.render_linker_map();
+        assert!(map.contains(".ravomio.asset.icon_home") && map.contains("> FLASH"));
+        assert!(map.contains(".ravomio.arena.icon_home") && map.contains("> SRAM"));
+        assert!(map.contains(".ravomio.asset.wallpaper") && map.contains("> EXT_RO"));
+        assert!(map.contains(".ravomio.arena.wallpaper") && map.contains("> SRAM"));
+        assert!(map.contains(".ravomio.asset.font_5x7") && !map.contains(".ravomio.arena.font_5x7"));
+    }
+
+    #[test]
+    fn reports_file_level_errors_for_missing_overflow_and_disallowed_access() {
+        let manifest = AssetManifest {
+            regions: sample_regions(),
+            assets: vec![
+                AssetEntry {
+                    id: "missing_storage".into(),
+                    source_file: "assets/missing.png".into(),
+                    size_bytes: 128,
+                    storage_region: "NO_SUCH_FLASH".into(),
+                    decode_arena: Some("NO_SUCH_RAM".into()),
+                    decode_arena_bytes: 256,
+                },
+                AssetEntry {
+                    id: "too_big".into(),
+                    source_file: "assets/huge.bin".into(),
+                    size_bytes: 200 * 1024,
+                    storage_region: "FLASH".into(),
+                    decode_arena: Some("SRAM".into()),
+                    decode_arena_bytes: 128 * 1024,
+                },
+                AssetEntry {
+                    id: "indirect_xip".into(),
+                    source_file: "assets/indirect.png".into(),
+                    size_bytes: 512,
+                    storage_region: "EXT_NO_XIP".into(),
+                    decode_arena: Some("FLASH".into()),
+                    decode_arena_bytes: 512,
+                },
+            ],
+        };
+
+        let errors = manifest.validate().expect_err("should fail validation");
+        assert_eq!(errors.len(), 6);
+
+        let rendered: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert!(rendered.iter().any(|e| e.contains("assets/missing.png") && e.contains("storage_region") && e.contains("does not exist")));
+        assert!(rendered.iter().any(|e| e.contains("assets/missing.png") && e.contains("decode_arena") && e.contains("does not exist")));
+        assert!(rendered.iter().any(|e| e.contains("assets/huge.bin") && e.contains("storage_region") && e.contains("overflow")));
+        assert!(rendered.iter().any(|e| e.contains("assets/huge.bin") && e.contains("decode_arena") && e.contains("overflow")));
+        assert!(rendered.iter().any(|e| e.contains("assets/indirect.png") && e.contains("storage_region") && e.contains("direct CPU access")));
+        assert!(rendered.iter().any(|e| e.contains("assets/indirect.png") && e.contains("decode_arena") && e.contains("read-only")));
+    }
+}
