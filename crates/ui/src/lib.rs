@@ -30,7 +30,9 @@ pub use accel::{
     render_strips_accelerated_dma, render_strips_dma_ping_pong,
 };
 pub use cjk_fonts::{FONT_CJK_12_1BPP, FONT_CJK_15_4BPP, FONT_CJK_20_4BPP};
-pub use damage::{DamageList, MonoPage, PageIter, StripIter};
+pub use damage::{
+    BufferDamageTracker, ConsumerDamage, DamageList, FrameDamage, MonoPage, PageIter, StripIter,
+};
 pub use declarative::{
     LayoutAxis, LayoutConstraint, MAX_UI_NODES, NodeKind, ParseErrorKind, RenderSummary,
     ResponsiveTokens, ScreenTier, SizeConstraint, SpecError, ThemeToken, UI_SPEC_VERSION, UiNode,
