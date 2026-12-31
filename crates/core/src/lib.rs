@@ -423,3 +423,5 @@ strip_buffer_bytes = 9088
 }
 
 pub mod asset_arena;
+
+pub mod bundle;
