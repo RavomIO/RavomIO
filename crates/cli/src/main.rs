@@ -153,6 +153,12 @@ struct Upload {
     release: bool,
     #[arg(short, long)]
     port: Option<String>,
+    /// 烧录前用于校验应用镜像容量的本地分区表 TOML 路径（按需开启）
+    #[arg(long)]
+    partition_table: Option<PathBuf>,
+    /// 配合 --partition-table 使用的目标应用分区名（默认 app）
+    #[arg(long, default_value = "app")]
+    partition: String,
 }
 
 #[derive(Debug)]
@@ -337,10 +343,22 @@ fn device(action: &str, port: Option<String>) -> Command {
     cmd
 }
 
+fn preflight_partition_check(opts: &Upload, image: &Path, quiet: bool) -> Result<()> {
+    if let Some(table_path) = opts.partition_table.as_deref() {
+        let report =
+            ravomio_core::partition::check_image_file_fit(table_path, &opts.partition, image)?;
+        if !quiet {
+            println!("{}", ravomio_core::partition::format_fit_report(&report));
+        }
+    }
+    Ok(())
+}
+
 fn upload(opts: Upload, monitor: bool) -> Result<()> {
     let project = load_project_guided()?;
     let image = build_firmware(opts.release, opts.catcat, true)
         .map_err(|e| anyhow!("{}", e.message()))?;
+    preflight_partition_check(&opts, &image, false)?;
     let mut cmd = device("flash", opts.port);
     if monitor {
         cmd.args(["--monitor", "--monitor-baud"])
@@ -427,6 +445,29 @@ fn run_with_timings(
         }
     };
     let build_ms = Some(build_start.elapsed().as_millis() as u64);
+
+    if let Err(err) = preflight_partition_check(&opts, &image, json) {
+        let report = timings::build_report(timings::TimingsInput {
+            board: Some(project.board),
+            target: TARGET,
+            profile,
+            catcat: opts.catcat,
+            total_ms: total_start.elapsed().as_millis() as u64,
+            cli_ms,
+            cli_failed: false,
+            build_ms,
+            build_failed: false,
+            flash_ms: None,
+            flash_failed: true,
+            boot: timings::BootOutcome::Skipped,
+            error: Some(format!("{err:#}")),
+        });
+        emit_timings_report(&report, json)?;
+        if json {
+            bail!(SilentExit);
+        }
+        return Err(err);
+    }
 
     let flash_start = Instant::now();
     let mut flash_cmd = device("flash", opts.port.clone());
