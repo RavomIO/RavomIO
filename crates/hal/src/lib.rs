@@ -1938,3 +1938,5 @@ pub mod battery;
 pub mod uart;
 
 pub mod periodic;
+
+pub mod pm_lock_audit;
