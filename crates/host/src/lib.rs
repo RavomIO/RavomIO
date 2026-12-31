@@ -891,3 +891,5 @@ pub mod input_trace;
 pub mod spi_bus;
 
 pub mod jitter;
+
+pub mod preview;
