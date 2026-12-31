@@ -20,6 +20,7 @@
 #![no_std]
 
 pub mod runtime;
+pub mod wake;
 
 use core::convert::Infallible;
 use core::fmt;
