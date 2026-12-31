@@ -895,3 +895,5 @@ pub mod jitter;
 pub mod preview;
 
 pub mod soak;
+
+pub mod snapshot;
