@@ -13,6 +13,7 @@
 pub mod hot_reload;
 #[cfg(target_os = "linux")]
 pub mod linux_fb;
+pub mod sensor_snapshot;
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
