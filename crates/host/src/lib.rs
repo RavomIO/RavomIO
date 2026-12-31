@@ -772,3 +772,6 @@ pub mod trace_overhead;
 pub mod perfetto;
 
 pub mod a11y_driver;
+
+mod tests {
+    use super::*;
