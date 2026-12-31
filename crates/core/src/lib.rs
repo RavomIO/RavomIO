@@ -865,3 +865,5 @@ pub mod partition;
 mod diagnostics;
 
 pub mod template_diff;
+
+pub mod repro;
