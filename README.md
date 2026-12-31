@@ -1,6 +1,6 @@
 # RavomIO
 
-面向 ESP32-C3 的 Rust 嵌入式 CLI 与跨端工具链，负责工程脚手架、桌面预览/模拟、构建诊断与上板验证；与独立图形引擎 [Mio](https://github.com/RavomIO/Mio) 的分工及远期协同方向见 [PRD.md](PRD.md)。官网：https://ravomio.github.io/ （独立仓库）。
+面向嵌入式 Rust 的跨平台 CLI 与工具链，负责工程脚手架、桌面预览/模拟、构建诊断、烧录监控与上板验证；当前以 ESP32-C3（含 ST7789 / CATCAT）与 STM32C532（OLED）为主要验证板卡，长期目标覆盖更广泛的 MCU 与 Linux 终端。与独立图形引擎 [Mio](https://github.com/RavomIO/Mio) 的分工及远期协同方向见 [PRD.md](PRD.md)。官网：https://ravomio.github.io/ （独立仓库）。
 
 ## 近期合入的能力亮点
 
