@@ -968,3 +968,121 @@ mod dma {
         assert_eq!(*log_err2.borrow(), vec!["sck_high", "step2_err"]);
     }
 }
+
+mod te_sync {
+    use ravomio_hal::te::{NoTe, TeClock, TeConfig, TePolarity, TeSignal, TeSync, TeWaitOutcome};
+
+    struct SimClock {
+        now: u32,
+        step: u32,
+        polls: u32,
+    }
+
+    impl SimClock {
+        fn new(step: u32) -> Self {
+            Self {
+                now: 0,
+                step,
+                polls: 0,
+            }
+        }
+    }
+
+    impl TeClock for SimClock {
+        fn now_us(&mut self) -> u32 {
+            self.polls += 1;
+            let t = self.now;
+            self.now = self.now.wrapping_add(self.step);
+            t
+        }
+    }
+
+    struct SimSignal {
+        samples: &'static [bool],
+        idx: usize,
+    }
+
+    impl SimSignal {
+        fn new(samples: &'static [bool]) -> Self {
+            Self { samples, idx: 0 }
+        }
+    }
+
+    impl TeSignal for SimSignal {
+        fn is_high(&mut self) -> bool {
+            let v = self
+                .samples
+                .get(self.idx)
+                .copied()
+                .unwrap_or_else(|| self.samples.last().copied().unwrap_or(false));
+            self.idx = self.idx.saturating_add(1);
+            v
+        }
+    }
+
+    #[test]
+    fn te_sync_handles_normal_edge_falling_edge_and_already_active() {
+        let mut te = TeSync::new(TeConfig::enabled(5_000));
+        let mut clock = SimClock::new(500);
+
+        // Normal rising edge: low -> low -> high
+        let mut sig = SimSignal::new(&[false, false, true]);
+        let out = te.wait_frame(&mut sig, &mut clock);
+        assert!(out.is_synced());
+        assert_eq!(out, TeWaitOutcome::Synced { waited_us: 1_000 });
+
+        // Already high at start: must wait for idle (low) then next rising edge (high)
+        let mut sig2 = SimSignal::new(&[true, true, false, true]);
+        let mut clock2 = SimClock::new(500);
+        let out2 = te.wait_frame(&mut sig2, &mut clock2);
+        assert_eq!(out2, TeWaitOutcome::Synced { waited_us: 1_500 });
+
+        // Falling edge polarity: high -> low
+        let mut te_fall = TeSync::new(TeConfig::enabled(5_000).with_polarity(TePolarity::Falling));
+        let mut sig3 = SimSignal::new(&[true, true, false]);
+        let mut clock3 = SimClock::new(500);
+        let out3 = te_fall.wait_frame(&mut sig3, &mut clock3);
+        assert_eq!(out3, TeWaitOutcome::Synced { waited_us: 1_000 });
+
+        assert_eq!(te.stats().synced, 2);
+        assert_eq!(te.stats().timed_out, 0);
+        assert_eq!(te.stats().total_waited_us, 2_500);
+        assert_eq!(te.stats().last_waited_us, 1_500);
+    }
+
+    #[test]
+    fn te_sync_handles_missing_stuck_late_and_unsupported() {
+        // Missing edge (stuck low) hits timeout instead of blocking forever
+        let mut te = TeSync::new(TeConfig::enabled(2_000));
+        let mut clock = SimClock::new(500);
+        let mut stuck_low = SimSignal::new(&[false]);
+        let out = te.wait_frame(&mut stuck_low, &mut clock);
+        assert!(out.is_timed_out());
+        assert_eq!(out, TeWaitOutcome::TimedOut { waited_us: 2_000 });
+
+        // Stuck high hits timeout
+        let mut clock_hi = SimClock::new(500);
+        let mut stuck_high = SimSignal::new(&[true]);
+        let out_hi = te.wait_frame(&mut stuck_high, &mut clock_hi);
+        assert_eq!(out_hi, TeWaitOutcome::TimedOut { waited_us: 2_000 });
+
+        // Late edge (arrives after timeout budget) returns TimedOut
+        let mut clock_late = SimClock::new(1_000);
+        let mut late_sig = SimSignal::new(&[false, false, false, false, true]);
+        let out_late = te.wait_frame(&mut late_sig, &mut clock_late);
+        assert_eq!(out_late, TeWaitOutcome::TimedOut { waited_us: 2_000 });
+
+        assert_eq!(te.stats().timed_out, 3);
+        assert_eq!(te.stats().synced, 0);
+
+        // Unsupported / disabled does zero clock polls
+        let mut disabled = TeSync::disabled();
+        let mut clock_off = SimClock::new(500);
+        let mut no_te = NoTe;
+        let out_off = disabled.wait_frame(&mut no_te, &mut clock_off);
+        assert_eq!(out_off, TeWaitOutcome::Unsupported);
+        assert_eq!(out_off.waited_us(), 0);
+        assert_eq!(clock_off.polls, 0);
+        assert_eq!(disabled.stats().unsupported, 1);
+    }
+}
