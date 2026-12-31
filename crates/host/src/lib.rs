@@ -12,6 +12,7 @@
 
 pub mod energy;
 pub mod hot_reload;
+pub mod idle_reclaim;
 #[cfg(target_os = "linux")]
 pub mod linux_fb;
 pub mod startup_bench;
