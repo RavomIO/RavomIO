@@ -857,3 +857,5 @@ pub mod keyboard;
 pub mod pseudo_l10n;
 
 pub mod designer_undo;
+
+pub mod dep_graph;
