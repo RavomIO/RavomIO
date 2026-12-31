@@ -4,7 +4,11 @@ mod timings;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cargo_metadata::Message;
 use clap::{Args, Parser, Subcommand};
-use ravomio_core::{BOARD, Project, TARGET, scaffold, validate_scaffold_target};
+use ravomio_core::{
+    BOARD, Project, TARGET,
+    assets::{AssetManifest, MANIFEST_FILE, check_project_assets},
+    scaffold, validate_scaffold_target,
+};
 use serde::Serialize;
 use std::{
     env,
@@ -123,6 +127,24 @@ enum Action {
     /// 检查主机工具链与编译目标（不会自动安装或修改系统）
     Doctor {
         /// 以带版本号的 JSON 文档输出检查结果
+        #[arg(long)]
+        json: bool,
+    },
+    /// 校验预览与固件共用的离线资源清单（只检查模式）
+    Assets {
+        #[command(subcommand)]
+        action: AssetsAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AssetsAction {
+    /// 只检查资源清单与当前文件摘要是否一致（不修改任何文件）
+    Check {
+        /// 资源清单路径（默认 mio-assets.toml）
+        #[arg(long, default_value = MANIFEST_FILE)]
+        manifest: PathBuf,
+        /// 以 JSON 文档输出检查结果
         #[arg(long)]
         json: bool,
     },
@@ -626,6 +648,24 @@ fn run_build(release: bool, catcat: bool, json: bool) -> Result<()> {
                 bail!(SilentExit);
             }
         };
+        if let Some(report) = check_project_assets(Path::new(".")).ok().flatten()
+            && !report.is_ok()
+        {
+            let report = BuildReport {
+                schema_version: 1,
+                command: "build",
+                status: "error",
+                board: Some(project.board),
+                target: TARGET,
+                profile,
+                catcat,
+                artifact: None,
+                stage: Some("assets"),
+                error: Some(report.format_summary()),
+            };
+            println!("{}", serde_json::to_string(&report)?);
+            bail!(SilentExit);
+        }
         match build_firmware(release, catcat, false) {
             Ok(image) => {
                 let report = BuildReport {
@@ -662,6 +702,15 @@ fn run_build(release: bool, catcat: bool, json: bool) -> Result<()> {
         }
     } else {
         load_project_guided()?;
+        if let Some(report) = check_project_assets(Path::new("."))?
+            && !report.is_ok()
+        {
+            return Err(anyhow!(GuidedError {
+                summary: report.format_summary(),
+                details: vec!["预览与固件共用 mio-assets.toml，构建前已拦截不一致的资源。".into()],
+                hint: Some("重新生成受影响的离线资源并更新 mio-assets.toml 后重试".into()),
+            }));
+        }
         let image = build_firmware(release, catcat, true)
             .map_err(|e| anyhow!("{}", e.message()))?;
         println!("{}", image.display());
@@ -814,6 +863,15 @@ fn run_preview_or_sim(sim_speed: Option<u32>) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     let headless_linux = false;
 
+    if let Some(report) = check_project_assets(Path::new("."))?
+        && !report.is_ok()
+    {
+        return Err(anyhow!(GuidedError {
+            summary: report.format_summary(),
+            details: vec!["预览与固件共用 mio-assets.toml，启动预览前已拦截不一致的资源。".into()],
+            hint: Some("重新生成受影响的离线资源并更新 mio-assets.toml 后重试".into()),
+        }));
+    }
     let host = Command::new("rustc")
         .args(["--print", "host-tuple"])
         .output()
@@ -840,6 +898,31 @@ fn run_preview_or_sim(sim_speed: Option<u32>) -> Result<()> {
         bail!("桌面预览进程退出非零：{status}");
     }
     Ok(())
+}
+
+fn run_assets_check(manifest_path: &Path, json: bool) -> Result<()> {
+    let manifest = AssetManifest::load(manifest_path)?;
+    let root = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let report = manifest.check(root);
+    if json {
+        println!("{}", serde_json::to_string(&report)?);
+        if report.is_ok() {
+            return Ok(());
+        }
+        bail!(SilentExit);
+    }
+    if report.is_ok() {
+        println!("assets: OK ({} checked)", report.checked);
+        return Ok(());
+    }
+    Err(anyhow!(GuidedError {
+        summary: report.format_summary(),
+        details: vec![format!("清单：{}", manifest_path.display())],
+        hint: Some("重新生成受影响的离线资源并更新清单摘要后重试".into()),
+    }))
 }
 
 fn run_cli() -> Result<()> {
@@ -873,6 +956,9 @@ fn run_cli() -> Result<()> {
         Action::Preview => run_preview_or_sim(None),
         Action::Sim { speed } => run_preview_or_sim(Some(speed)),
         Action::Doctor { json } => run_doctor(json),
+        Action::Assets {
+            action: AssetsAction::Check { manifest, json },
+        } => run_assets_check(&manifest, json),
         Action::Build {
             release,
             catcat,

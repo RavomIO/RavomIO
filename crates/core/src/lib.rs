@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
+pub mod assets;
 pub mod int01;
 
 pub const BOARD: &str = "esp32-c3-devkitm-1";
