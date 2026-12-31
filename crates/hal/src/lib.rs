@@ -163,6 +163,11 @@ pub const fn adaptive_chunk_rows(
 /// Encodes `Rgb565` pixels into big-endian SPI wire bytes (`[hi, lo]`) inside `out`.
 ///
 /// Packs `min(pixels.len(), out.len() / 2)` pixels and returns the number of bytes written.
+///
+/// # Contract
+/// - Reads `pixels` in host order without mutating the source slice, so callers may safely
+///   reuse `pixels` across consecutive frames without risking double byte-swapping.
+/// - On odd-length `out`, the trailing byte is left untouched and only whole pixels are written.
 #[inline]
 pub fn encode_rgb565_be(pixels: &[Rgb565], out: &mut [u8]) -> usize {
     let (chunks, _) = out.as_chunks_mut::<2>();
@@ -174,6 +179,14 @@ pub fn encode_rgb565_be(pixels: &[Rgb565], out: &mut [u8]) -> usize {
 }
 
 /// Byte-swaps `Rgb565` pixels in place between host little-endian and big-endian SPI wire order.
+///
+/// # Contract
+/// - This operation is an involution (applying it twice restores the original values).
+/// - Callers that swap a buffer in place before handing it to a raw transport must track its
+///   endianness state across both success and error returns to avoid double-swapping on reuse.
+/// - High-level streaming helpers (`St7789Dma::write_pixels_dma`, `St7789Dma::write_dma_strip`)
+///   encode via [`encode_rgb565_be`] into a separate staging/FIFO buffer and never call this
+///   function on the caller's pixel slice.
 #[inline]
 pub fn swap_rgb565_be_in_place(pixels: &mut [Rgb565]) {
     for px in pixels {

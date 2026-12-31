@@ -967,4 +967,164 @@ mod dma {
         assert_eq!(res2, Err(HalError::Bus("spi_init_failed")));
         assert_eq!(*log_err2.borrow(), vec!["sck_high", "step2_err"]);
     }
+
+    #[test]
+    fn rgb565_wire_order_and_in_place_swap_contract() {
+        use ravomio_hal::{
+            AsyncSpiDma, DMA_MIN_BYTES, DmaDispatch, HalError, St7789Config, St7789Dma,
+            encode_rgb565_be, swap_rgb565_be_in_place,
+        };
+
+        struct RecordingDma {
+            tx: Vec<u8>,
+            busy: bool,
+            fail_next: bool,
+        }
+
+        impl RecordingDma {
+            fn new() -> Self {
+                Self {
+                    tx: Vec::new(),
+                    busy: false,
+                    fail_next: false,
+                }
+            }
+        }
+
+        impl AsyncSpiDma for RecordingDma {
+            type Error = &'static str;
+
+            fn write_blocking(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err("fifo_err");
+                }
+                self.tx.extend_from_slice(bytes);
+                Ok(())
+            }
+
+            fn start_dma_tx(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err("dma_err");
+                }
+                self.tx.extend_from_slice(bytes);
+                self.busy = true;
+                Ok(())
+            }
+
+            fn start_dma_rgb565_be(&mut self, pixels: &[Rgb565]) -> Result<(), Self::Error> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err("dma_rgb565_err");
+                }
+                for px in pixels {
+                    self.tx.extend_from_slice(&px.to_be_bytes());
+                }
+                self.busy = true;
+                Ok(())
+            }
+
+            fn wait_dma_idle(&mut self) -> Result<(), Self::Error> {
+                self.busy = false;
+                Ok(())
+            }
+        }
+
+        struct NoopPin;
+        impl embedded_hal::digital::ErrorType for NoopPin {
+            type Error = core::convert::Infallible;
+        }
+        impl embedded_hal::digital::OutputPin for NoopPin {
+            fn set_low(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn set_high(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        // Red, Green, Blue, Black, White in standard RGB565.
+        let palette = [
+            Rgb565(0xF800), // red
+            Rgb565(0x07E0), // green
+            Rgb565(0x001F), // blue
+            Rgb565(0x0000), // black
+            Rgb565(0xFFFF), // white
+        ];
+
+        // Build an odd-length 33-pixel frame (66 bytes > DMA_MIN_BYTES = 64) to exercise DMA.
+        assert_eq!(DMA_MIN_BYTES, 65);
+        let dma_frame: Vec<Rgb565> = (0..33).map(|i| palette[i % palette.len()]).collect();
+        let mut host_be = vec![0u8; dma_frame.len() * 2];
+        assert_eq!(encode_rgb565_be(&dma_frame, &mut host_be), 66);
+
+        // Odd-length 5-pixel frame (10 bytes < DMA_MIN_BYTES) exercises direct FIFO.
+        let fifo_frame = palette.to_vec();
+        let mut fifo_host_be = [0u8; 10];
+        assert_eq!(encode_rgb565_be(&fifo_frame, &mut fifo_host_be), 10);
+        assert_eq!(
+            fifo_host_be,
+            [0xF8, 0x00, 0x07, 0xE0, 0x00, 0x1F, 0x00, 0x00, 0xFF, 0xFF]
+        );
+
+        let mut drv = St7789Dma::new(
+            RecordingDma::new(),
+            NoopPin,
+            NoopPin,
+            St7789Config::catcat_284x240(),
+        );
+        let mut dma_buf = [0u8; 128];
+
+        // Multi-frame reuse: FIFO and DMA produce identical wire bytes to host encode_rgb565_be
+        // on every frame, and never mutate caller pixel slices.
+        for _ in 0..3 {
+            drv.bus_mut().tx.clear();
+            assert_eq!(
+                drv.write_pixels_dma(&fifo_frame).unwrap(),
+                DmaDispatch::DirectFifo
+            );
+            assert_eq!(drv.bus_mut().tx.as_slice(), &fifo_host_be);
+
+            drv.bus_mut().tx.clear();
+            assert_eq!(
+                drv.write_dma_strip(&dma_frame, &mut dma_buf).unwrap(),
+                DmaDispatch::AsyncDma
+            );
+            drv.wait_dma_idle().unwrap();
+            assert_eq!(drv.bus_mut().tx.as_slice(), host_be.as_slice());
+        }
+        assert_eq!(fifo_frame, palette);
+
+        // Error paths also leave the caller's pixel slice untouched.
+        drv.bus_mut().fail_next = true;
+        assert_eq!(
+            drv.write_pixels_dma(&fifo_frame),
+            Err(HalError::Bus("fifo_err"))
+        );
+        assert_eq!(fifo_frame, palette);
+
+        drv.bus_mut().fail_next = true;
+        assert_eq!(
+            drv.write_dma_strip(&dma_frame, &mut dma_buf),
+            Err(HalError::Bus("dma_err"))
+        );
+        assert_eq!(dma_frame[..5], palette);
+
+        // In-place swap is an involution: single swap yields BE byte layout, double swap restores.
+        let mut swapped = palette;
+        swap_rgb565_be_in_place(&mut swapped);
+        assert_eq!(
+            swapped,
+            [
+                Rgb565(0x00F8),
+                Rgb565(0xE007),
+                Rgb565(0x1F00),
+                Rgb565(0x0000),
+                Rgb565(0xFFFF),
+            ]
+        );
+        swap_rgb565_be_in_place(&mut swapped);
+        assert_eq!(swapped, palette);
+    }
 }
