@@ -57,6 +57,7 @@ pub mod epd_refresh_policy;
 
 pub mod isr_queue;
 pub mod runtime;
+pub mod wakeup_handoff;
 pub mod present_coalesce;
 pub mod backlight_curve;
 pub mod idle_deadline;
