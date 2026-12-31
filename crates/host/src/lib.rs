@@ -781,3 +781,5 @@ pub mod visibility;
 pub use visibility::{PresentPlan, VisibilityController, VisibilityMetrics, VisibilityState};
 
 pub mod offscreen;
+
+pub mod parallel_strips;
