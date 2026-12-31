@@ -429,3 +429,5 @@ pub mod bundle;
 pub mod bundle_swap;
 
 pub mod gfx_deps;
+
+pub mod config_commit;
