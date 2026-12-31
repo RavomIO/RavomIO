@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "command": "doctor",
+  "status": "ok",
+  "healthy": true,
+  "checks": [
+    {
+      "name": "rustc",
+      "kind": "tool",
+      "ok": true,
+      "detail": "rustc 1.89.0"
+    }
+  ],
+  "remedies": []
+}

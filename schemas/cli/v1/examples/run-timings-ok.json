@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "command": "run",
+  "status": "ok",
+  "board": "esp32-c3-devkitm-1",
+  "target": "riscv32imc-unknown-none-elf",
+  "profile": "dev",
+  "catcat": false,
+  "total_ms": 900,
+  "phases": [
+    {
+      "name": "cli",
+      "label": "CLI 准备",
+      "status": "measured",
+      "duration_ms": 5
+    },
+    {
+      "name": "build",
+      "label": "构建 (Cargo)",
+      "status": "measured",
+      "duration_ms": 400
+    },
+    {
+      "name": "link",
+      "label": "链接",
+      "status": "merged",
+      "merged_into": "build",
+      "note": "与构建阶段合并计时：cargo build 内部调用链接器，无法独立拆出"
+    },
+    {
+      "name": "package",
+      "label": "打包",
+      "status": "merged",
+      "merged_into": "flash",
+      "note": "与烧录阶段合并计时：espflash flash 内部完成镜像打包与写入，无法独立拆出"
+    },
+    {
+      "name": "flash",
+      "label": "烧录 (espflash)",
+      "status": "measured",
+      "duration_ms": 300
+    },
+    {
+      "name": "boot_to_first_output",
+      "label": "启动到首条输出",
+      "status": "measured",
+      "duration_ms": 195
+    }
+  ],
+  "first_output_line": "Hello from RavomIO!"
+}

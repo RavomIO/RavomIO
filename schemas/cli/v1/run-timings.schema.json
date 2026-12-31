@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ravomio.dev/schemas/cli/v1/run-timings.schema.json",
+  "title": "RavomIO CLI run --timings --json report (v1)",
+  "description": "Machine-readable output of `mio run --timings --json`. All duration fields are integer milliseconds (ms). Unknown extra fields are permitted so older consumers can skip additive fields.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "command",
+    "status",
+    "target",
+    "profile",
+    "catcat",
+    "total_ms",
+    "phases"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Report schema version."
+    },
+    "command": {
+      "type": "string",
+      "const": "run",
+      "description": "CLI subcommand that produced this report."
+    },
+    "status": {
+      "type": "string",
+      "enum": ["ok", "timeout", "error"],
+      "description": "Overall run status."
+    },
+    "board": {
+      "type": "string",
+      "description": "Optional board name resolved from project configuration."
+    },
+    "target": {
+      "type": "string",
+      "description": "Rust target triple used for the run."
+    },
+    "profile": {
+      "type": "string",
+      "description": "Cargo build profile (e.g. dev, release)."
+    },
+    "catcat": {
+      "type": "boolean",
+      "description": "Whether the catcat feature/mode was enabled."
+    },
+    "total_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total elapsed wall-clock time in milliseconds (ms)."
+    },
+    "phases": {
+      "type": "array",
+      "description": "Ordered timing phases (cli, build, link, package, flash, boot_to_first_output).",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["name", "label", "status"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Stable phase identifier."
+          },
+          "label": {
+            "type": "string",
+            "description": "Human-readable phase label."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "measured",
+              "merged",
+              "timeout",
+              "unmeasured",
+              "failed",
+              "skipped"
+            ],
+            "description": "Phase measurement status."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Measured phase duration in milliseconds (ms). Omitted when merged, timeout, unmeasured, or skipped."
+          },
+          "merged_into": {
+            "type": "string",
+            "description": "Name of the parent phase into which this phase's time is merged."
+          },
+          "note": {
+            "type": "string",
+            "description": "Optional explanatory note."
+          }
+        }
+      }
+    },
+    "first_output_line": {
+      "type": "string",
+      "description": "Optional first non-boilerplate output line matched from serial monitor."
+    },
+    "error": {
+      "type": "string",
+      "description": "Optional error or timeout description."
+    }
+  }
+}

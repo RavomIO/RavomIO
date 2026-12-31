@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "command": "run",
+  "status": "timeout",
+  "board": "esp32-c3-devkitm-1",
+  "target": "riscv32imc-unknown-none-elf",
+  "profile": "dev",
+  "catcat": false,
+  "total_ms": 1500,
+  "phases": [
+    {
+      "name": "cli",
+      "label": "CLI 准备",
+      "status": "measured",
+      "duration_ms": 4
+    },
+    {
+      "name": "build",
+      "label": "构建 (Cargo)",
+      "status": "measured",
+      "duration_ms": 300
+    },
+    {
+      "name": "link",
+      "label": "链接",
+      "status": "merged",
+      "merged_into": "build"
+    },
+    {
+      "name": "package",
+      "label": "打包",
+      "status": "merged",
+      "merged_into": "flash"
+    },
+    {
+      "name": "flash",
+      "label": "烧录 (espflash)",
+      "status": "measured",
+      "duration_ms": 196
+    },
+    {
+      "name": "boot_to_first_output",
+      "label": "启动到首条输出",
+      "status": "timeout",
+      "note": "等待 1s 超时，未检测到首条应用输出（不补零）"
+    }
+  ],
+  "error": "等待首条应用输出超时"
+}

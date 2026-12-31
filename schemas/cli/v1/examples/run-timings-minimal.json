@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "command": "run",
+  "status": "error",
+  "target": "riscv32imc-unknown-none-elf",
+  "profile": "dev",
+  "catcat": false,
+  "total_ms": 12,
+  "phases": [
+    {
+      "name": "cli",
+      "label": "CLI 准备",
+      "status": "failed",
+      "duration_ms": 12
+    }
+  ]
+}

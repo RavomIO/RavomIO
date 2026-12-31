@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "command": "doctor",
+  "status": "error",
+  "healthy": false,
+  "checks": [
+    {
+      "name": "riscv32imc-unknown-none-elf",
+      "kind": "target",
+      "ok": false,
+      "detail": "target not installed",
+      "remedy": "rustup target add riscv32imc-unknown-none-elf"
+    }
+  ],
+  "remedies": [
+    "rustup target add riscv32imc-unknown-none-elf"
+  ]
+}
