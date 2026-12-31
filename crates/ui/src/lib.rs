@@ -275,3 +275,6 @@ pub mod event_queue;
 pub use event_queue::{
     BoundedEventQueue, EventRecoveryState, InputEvent, KeySnapshot, OverflowFlags,
 };
+
+pub mod slab;
+pub use slab::{DecodeError, DecodePriority, SlabError, SlabLease, SlabPool, SlabStats};
