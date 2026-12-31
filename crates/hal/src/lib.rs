@@ -19,6 +19,7 @@
 
 #![no_std]
 
+pub mod dcache;
 pub mod runtime;
 
 use core::convert::Infallible;
