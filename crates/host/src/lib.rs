@@ -13,6 +13,7 @@
 pub mod hot_reload;
 #[cfg(target_os = "linux")]
 pub mod linux_fb;
+pub mod strip_buffer_sim;
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
