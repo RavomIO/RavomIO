@@ -20,6 +20,7 @@
 #![no_std]
 
 pub mod runtime;
+pub mod time;
 
 use core::convert::Infallible;
 use core::fmt;
