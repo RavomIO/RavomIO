@@ -21,6 +21,7 @@
 
 pub mod isr_queue;
 pub mod runtime;
+pub mod spi_clock;
 
 use core::convert::Infallible;
 use core::fmt;
