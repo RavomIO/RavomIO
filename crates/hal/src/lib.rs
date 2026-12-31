@@ -2234,3 +2234,5 @@ pub mod heap_probe;
 pub mod boot;
 
 pub mod vscroll;
+
+pub mod spi_arbiter;
