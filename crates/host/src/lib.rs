@@ -881,3 +881,5 @@ pub mod skip_report;
 pub mod hotspot_sourcemap;
 
 pub mod heatmap;
+
+pub mod anim_regression;
