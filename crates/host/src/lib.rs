@@ -845,3 +845,5 @@ pub mod asset_pipeline;
 pub mod task_dag;
 
 pub mod task_progress;
+
+pub mod sched_trace;
