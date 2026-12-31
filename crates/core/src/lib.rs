@@ -448,3 +448,5 @@ pub mod hw_test_plan;
 pub mod asset_uid;
 
 pub mod compact_event;
+
+pub mod fat_image;
