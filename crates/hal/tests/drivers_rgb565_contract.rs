@@ -1,0 +1,1130 @@
+//! Driver tests with mocked SPI/I2C/GPIO buses.
+
+use core::convert::Infallible;
+
+use ravomio_ui::{Color, DamageList, IRect, InputSource, MonoPageSink, PalEvent, Rgb565};
+
+mod embedded_hal_tests {
+    use super::*;
+    use embedded_hal::delay::DelayNs;
+    use embedded_hal::digital::{ErrorType as PinErr, InputPin, OutputPin};
+    use embedded_hal::i2c::{ErrorType as I2cErr, I2c, Operation as I2cOp};
+    use embedded_hal::spi::{ErrorType as SpiErr, Operation as SpiOp, SpiDevice};
+    use ravomio_hal::{
+        BitBangI2c, BitBangI2cError, GpioKeypad, NoPin, OledConfig, Ssd1306I2c, Ssd1306Spi, St7789,
+        St7789Config,
+    };
+    use ravomio_ui::render_strips;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct NoopDelay;
+    impl DelayNs for NoopDelay {
+        fn delay_ns(&mut self, _: u32) {}
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedPinState {
+        dc_high: Rc<RefCell<bool>>,
+    }
+
+    struct MockDcPin(SharedPinState);
+    impl PinErr for MockDcPin {
+        type Error = Infallible;
+    }
+    impl OutputPin for MockDcPin {
+        fn set_low(&mut self) -> Result<(), Self::Error> {
+            *self.0.dc_high.borrow_mut() = false;
+            Ok(())
+        }
+        fn set_high(&mut self) -> Result<(), Self::Error> {
+            *self.0.dc_high.borrow_mut() = true;
+            Ok(())
+        }
+    }
+
+    struct RecordingSpi {
+        pin: SharedPinState,
+        cmds: Vec<u8>,
+        data_bytes: Vec<u8>,
+    }
+
+    impl SpiErr for RecordingSpi {
+        type Error = Infallible;
+    }
+
+    impl SpiDevice<u8> for RecordingSpi {
+        fn transaction(&mut self, ops: &mut [SpiOp<'_, u8>]) -> Result<(), Self::Error> {
+            let is_data = *self.pin.dc_high.borrow();
+            for op in ops {
+                if let SpiOp::Write(buf) = op {
+                    if is_data {
+                        self.data_bytes.extend_from_slice(buf);
+                    } else {
+                        self.cmds.extend_from_slice(buf);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn st7789_spi_driver_sets_caset_raset_with_offset_and_streams_be_rgb565() {
+        let state = SharedPinState::default();
+        let spi = RecordingSpi {
+            pin: state.clone(),
+            cmds: Vec::new(),
+            data_bytes: Vec::new(),
+        };
+        let mut st = St7789::without_rst(spi, MockDcPin(state), St7789Config::catcat_284x240());
+        st.init(&mut NoopDelay).unwrap();
+
+        let (mut spi, dc, _) = st.into_parts();
+        assert!(spi.cmds.contains(&0x11)); // SLPOUT
+        assert!(spi.cmds.contains(&0x29)); // DISPON
+        spi.cmds.clear();
+        spi.data_bytes.clear();
+
+        let mut st = St7789::without_rst(spi, dc, St7789Config::catcat_284x240());
+        let mut strip = [Rgb565::BLACK; 64];
+        let mut dmg = DamageList::<2>::new();
+        // 1px * 4h dirty strip at x=10, y=20 (with x_offset=18 -> XS=28, XE=28, YS=20, YE=23)
+        let rect = IRect::new(10, 20, 1, 4);
+        dmg.push(rect);
+        let stats = render_strips(&dmg, Color::WHITE, &mut strip, &mut st, |_c| {}).unwrap();
+        assert_eq!(stats.bytes, 8);
+
+        let (spi, _, _) = st.into_parts();
+        assert_eq!(spi.cmds, vec![0x2A, 0x2B, 0x2C]);
+        // CASET (4B) + RASET (4B) + 4 white pixels (8B = 0xFF * 8)
+        assert_eq!(
+            spi.data_bytes,
+            vec![
+                0, 28, 0, 28, // CASET: XS=28, XE=28
+                0, 20, 0, 23, // RASET: YS=20, YE=23
+                0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            ]
+        );
+    }
+
+    #[test]
+    fn st7789_begin_window_and_write_pixels_stream_small_and_large_bursts() {
+        let state = SharedPinState::default();
+        let spi = RecordingSpi {
+            pin: state.clone(),
+            cmds: Vec::new(),
+            data_bytes: Vec::new(),
+        };
+        let mut st = St7789::without_rst(spi, MockDcPin(state.clone()), St7789Config::catcat_284x240());
+
+        // Out-of-bounds window emits no commands and returns empty rect.
+        let empty = st.begin_window(IRect::new(300, 0, 10, 10)).unwrap();
+        assert!(empty.is_empty());
+
+        // Partially out-of-bounds window clips cleanly and sets DC high after RAMWR.
+        let clipped = st.begin_window(IRect::new(-2, 10, 10, 50)).unwrap();
+        assert_eq!(clipped, IRect::new(0, 10, 8, 50));
+        assert!(*state.dc_high.borrow());
+
+        // Empty slice is a no-op; small (<= 32 px) and large (> 32 px) bursts stream big-endian.
+        st.write_pixels(&[]).unwrap();
+        let small: Vec<Rgb565> = (0..16).map(|i| Rgb565(0x1000 + i)).collect();
+        let large: Vec<Rgb565> = (0..384).map(|i| Rgb565(0x2000 + i)).collect();
+        st.write_pixels(&small).unwrap();
+        st.write_pixels(&large).unwrap();
+
+        let (spi, _, _) = st.into_parts();
+        assert_eq!(spi.cmds, vec![0x2A, 0x2B, 0x2C]);
+        let mut expected = vec![
+            0, 18, 0, 25, // CASET: x_offset=18, 0..=7 -> 18..=25
+            0, 10, 0, 59, // RASET: 10..=59
+        ];
+        for px in small.iter().chain(large.iter()) {
+            expected.extend_from_slice(&px.to_be_bytes());
+        }
+        assert_eq!(spi.data_bytes, expected);
+    }
+
+    #[test]
+    fn st7789_stream_window_sends_single_header_across_multiple_strips() {
+        let state = SharedPinState::default();
+        let spi = RecordingSpi {
+            pin: state.clone(),
+            cmds: Vec::new(),
+            data_bytes: Vec::new(),
+        };
+        let mut st = St7789::without_rst(spi, MockDcPin(state), St7789Config::catcat_284x240());
+
+        // 10x7 window with a 25-pixel strip buffer -> adaptive_chunk_rows(25, 10, 7) = 2 -> 4 strips (2, 2, 2, 1)
+        let mut strip_buf = [Rgb565::BLACK; 25];
+        let stats = st
+            .stream_window(IRect::new(5, 10, 10, 7), &mut strip_buf, |stripe, out| {
+                for (i, px) in out.iter_mut().enumerate() {
+                    *px = Rgb565(((stripe.y0 as u16) << 4) | (i as u16));
+                }
+            })
+            .unwrap();
+
+        assert_eq!(stats.clipped, IRect::new(5, 10, 10, 7));
+        assert_eq!(stats.strips, 4);
+        assert_eq!(stats.pixels, 70);
+
+        let (spi, _, _) = st.into_parts();
+        // CASET + RASET + RAMWR sent ONCE for all 4 strips!
+        assert_eq!(spi.cmds, vec![0x2A, 0x2B, 0x2C]);
+        assert_eq!(spi.data_bytes.len(), 8 + 70 * 2);
+    }
+
+    struct RecordingI2c {
+        packets: Vec<(u8, Vec<u8>)>,
+    }
+
+    impl I2cErr for RecordingI2c {
+        type Error = Infallible;
+    }
+
+    impl I2c for RecordingI2c {
+        fn transaction(&mut self, addr: u8, ops: &mut [I2cOp<'_>]) -> Result<(), Self::Error> {
+            for op in ops {
+                if let I2cOp::Write(b) = op {
+                    self.packets.push((addr, b.to_vec()));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ssd1306_and_sh1106_i2c_spi_drivers_apply_charge_pump_and_column_offset() {
+        let mut sh = Ssd1306I2c::new(
+            RecordingI2c {
+                packets: Vec::new(),
+            },
+            OledConfig::sh1106_128x64(),
+        );
+        sh.init().unwrap();
+        sh.flush_page(3, 10, &[0xAA, 0x55]).unwrap();
+
+        let bus = sh.into_inner();
+        // Init packet must contain SH1106/CH1116 DC-DC pump command 0xAD, 0x8B
+        assert!(bus.packets[0].1.windows(2).any(|w| w == [0xAD, 0x8B]));
+        // Address packet for page 3, x0 = 10 + col_offset(2) = 12 (0x0C -> lo=0x0C, hi=0x10)
+        assert_eq!(bus.packets[1], (0x3C, vec![0x00, 0xB3, 0x0C, 0x10]));
+        assert_eq!(bus.packets[2], (0x3C, vec![0x40, 0xAA, 0x55]));
+
+        // Also test 4-wire SPI SSD1306 variant (`0x8D, 0x14` charge pump, `col_offset = 0`)
+        let pstate = SharedPinState::default();
+        let mut spi_oled = Ssd1306Spi::without_rst(
+            RecordingSpi {
+                pin: pstate.clone(),
+                cmds: Vec::new(),
+                data_bytes: Vec::new(),
+            },
+            MockDcPin(pstate),
+            OledConfig::ssd1306_128x64(),
+        );
+        spi_oled.init(&mut NoopDelay).unwrap();
+        spi_oled.flush_page(1, 5, &[0xF0]).unwrap();
+        let (spi_rec, _, _) = spi_oled.into_parts();
+        assert!(spi_rec.cmds.windows(2).any(|w| w == [0x8D, 0x14]));
+        assert_eq!(&spi_rec.cmds[spi_rec.cmds.len() - 3..], &[0xB1, 0x05, 0x10]);
+        assert_eq!(spi_rec.data_bytes, vec![0xF0]);
+    }
+
+    struct ToggleInputPin(bool);
+    impl PinErr for ToggleInputPin {
+        type Error = Infallible;
+    }
+    impl InputPin for ToggleInputPin {
+        fn is_high(&mut self) -> Result<bool, Self::Error> {
+            Ok(self.0)
+        }
+        fn is_low(&mut self) -> Result<bool, Self::Error> {
+            Ok(!self.0)
+        }
+    }
+
+    #[test]
+    fn gpio_keypad_emits_rising_edge_events_without_duplicate_holds() {
+        let mut kp = GpioKeypad::new_active_low(
+            ToggleInputPin(false), // NEXT pressed (active-low = false)
+            NoPin,
+            ToggleInputPin(false), // CONFIRM pressed simultaneously
+        );
+        assert_eq!(kp.poll_event().unwrap(), Some(PalEvent::FocusNext));
+        assert_eq!(kp.poll_event().unwrap(), Some(PalEvent::Confirm));
+        // Still held low on next poll -> no duplicate repeat!
+        assert_eq!(kp.poll_event().unwrap(), None);
+    }
+
+    struct OpenDrainPin {
+        drive_high: bool,
+        force_low_on_ack: bool,
+        clocks: Rc<RefCell<u32>>,
+        is_scl: bool,
+    }
+
+    impl PinErr for OpenDrainPin {
+        type Error = Infallible;
+    }
+
+    impl OutputPin for OpenDrainPin {
+        fn set_low(&mut self) -> Result<(), Self::Error> {
+            self.drive_high = false;
+            Ok(())
+        }
+        fn set_high(&mut self) -> Result<(), Self::Error> {
+            self.drive_high = true;
+            if self.is_scl {
+                *self.clocks.borrow_mut() += 1;
+            }
+            Ok(())
+        }
+    }
+
+    impl InputPin for OpenDrainPin {
+        fn is_high(&mut self) -> Result<bool, Self::Error> {
+            if !self.is_scl && self.drive_high && self.force_low_on_ack {
+                Ok(false) // Slave pulls SDA low (ACK)
+            } else {
+                Ok(self.drive_high)
+            }
+        }
+        fn is_low(&mut self) -> Result<bool, Self::Error> {
+            Ok(!self.is_high()?)
+        }
+    }
+
+    #[test]
+    fn bitbang_i2c_handles_ack_and_nack_correctly() {
+        let clocks = Rc::new(RefCell::new(0));
+        let scl = OpenDrainPin {
+            drive_high: true,
+            force_low_on_ack: false,
+            clocks: clocks.clone(),
+            is_scl: true,
+        };
+        let sda_ack = OpenDrainPin {
+            drive_high: true,
+            force_low_on_ack: true,
+            clocks: clocks.clone(),
+            is_scl: false,
+        };
+        let mut i2c_ok = BitBangI2c::fast_mode_400khz(scl, sda_ack, NoopDelay);
+        assert_eq!(i2c_ok.write(0x3C, &[0x00, 0xAF]), Ok(()));
+
+        // Now test NACK when no slave pulls SDA low
+        let clocks2 = Rc::new(RefCell::new(0));
+        let scl2 = OpenDrainPin {
+            drive_high: true,
+            force_low_on_ack: false,
+            clocks: clocks2.clone(),
+            is_scl: true,
+        };
+        let sda_nack = OpenDrainPin {
+            drive_high: true,
+            force_low_on_ack: false,
+            clocks: clocks2,
+            is_scl: false,
+        };
+        let mut i2c_nack = BitBangI2c::fast_mode_400khz(scl2, sda_nack, NoopDelay);
+        assert_eq!(i2c_nack.write(0x3C, &[]), Err(BitBangI2cError::NackAddress));
+    }
+}
+
+mod dma {
+    use ravomio_ui::{
+        Canvas, Color, DamageList, IRect, Rgb565, Theme, render_strips_dma_ping_pong,
+    };
+    #[test]
+    fn st7789_dma_driver_streams_nonblocking_rgb565_bursts() {
+        use ravomio_hal::{AsyncSpiDma, NoPin, St7789Config, St7789Dma};
+
+        #[derive(Default)]
+        struct MockSpiDma {
+            cmds: Vec<Vec<u8>>,
+            dma_pixels: usize,
+            busy: bool,
+            waits: usize,
+        }
+
+        impl AsyncSpiDma for MockSpiDma {
+            type Error = core::convert::Infallible;
+            fn write_blocking(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+                assert!(!self.busy, "command issued before previous DMA finished");
+                self.cmds.push(bytes.to_vec());
+                Ok(())
+            }
+            fn start_dma_rgb565_be(&mut self, pixels: &[Rgb565]) -> Result<(), Self::Error> {
+                assert!(!self.busy);
+                self.busy = true;
+                self.dma_pixels += pixels.len();
+                Ok(())
+            }
+            fn wait_dma_idle(&mut self) -> Result<(), Self::Error> {
+                self.busy = false;
+                self.waits += 1;
+                Ok(())
+            }
+        }
+
+        let mut drv = St7789Dma::new(
+            MockSpiDma::default(),
+            NoPin,
+            NoPin,
+            St7789Config::catcat_284x240(),
+        );
+        let mut dmg = DamageList::<2>::with_bounds(drv.bounds());
+        dmg.push(IRect::new(0, 0, 284, 8));
+        let mut a = [Rgb565(0x1234); 284 * 4];
+        let mut b = [Rgb565(0x5678); 284 * 4];
+
+        let stats =
+            render_strips_dma_ping_pong(&dmg, Color::BLACK, &mut a, &mut b, &mut drv, |c| {
+                c.fill_rect(IRect::new(0, 0, 284, 8), Theme::DARK.accent)
+            })
+            .unwrap();
+
+        assert_eq!(stats.frame.flushes, 2);
+        assert_eq!(stats.dma_overlapped_strips, 1);
+        assert_eq!(drv.bus_mut().dma_pixels, 284 * 8);
+        assert!(!drv.bus_mut().busy);
+    }
+
+    #[test]
+    fn st7789_dma_single_window_multi_strip_streams_header_once_and_dispatches_fifo_vs_dma() {
+        use core::convert::Infallible;
+        use embedded_hal::digital::{ErrorType as PinErr, OutputPin};
+        use ravomio_hal::{
+            AsyncSpiDma, DMA_MIN_BYTES, DmaDispatch, St7789Config, St7789Dma, encode_rgb565_be,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Clone, Default)]
+        struct DcState(Rc<RefCell<bool>>);
+
+        struct TrackedDc(DcState);
+        impl PinErr for TrackedDc {
+            type Error = Infallible;
+        }
+        impl OutputPin for TrackedDc {
+            fn set_low(&mut self) -> Result<(), Self::Error> {
+                *self.0.0.borrow_mut() = false;
+                Ok(())
+            }
+            fn set_high(&mut self) -> Result<(), Self::Error> {
+                *self.0.0.borrow_mut() = true;
+                Ok(())
+            }
+        }
+
+        struct DetailedSpiDma {
+            dc: DcState,
+            cmds: Vec<u8>,
+            wire_data: Vec<u8>,
+            direct_data_writes: usize,
+            dma_tx_transfers: usize,
+            dma_rgb565_transfers: usize,
+            busy: bool,
+            waits: usize,
+        }
+
+        impl DetailedSpiDma {
+            fn new(dc: DcState) -> Self {
+                Self {
+                    dc,
+                    cmds: Vec::new(),
+                    wire_data: Vec::new(),
+                    direct_data_writes: 0,
+                    dma_tx_transfers: 0,
+                    dma_rgb565_transfers: 0,
+                    busy: false,
+                    waits: 0,
+                }
+            }
+        }
+
+        impl AsyncSpiDma for DetailedSpiDma {
+            type Error = Infallible;
+
+            fn write_blocking(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+                assert!(!self.busy, "blocking write while DMA in flight");
+                if *self.dc.0.borrow() {
+                    self.direct_data_writes += 1;
+                    self.wire_data.extend_from_slice(bytes);
+                } else {
+                    self.cmds.extend_from_slice(bytes);
+                }
+                Ok(())
+            }
+
+            fn start_dma_rgb565_be(&mut self, pixels: &[Rgb565]) -> Result<(), Self::Error> {
+                assert!(!self.busy, "DMA started while previous DMA in flight");
+                assert!(*self.dc.0.borrow(), "DC must stay HIGH during pixel DMA");
+                self.busy = true;
+                self.dma_rgb565_transfers += 1;
+                for px in pixels {
+                    self.wire_data.extend_from_slice(&px.to_be_bytes());
+                }
+                Ok(())
+            }
+
+            fn start_dma_tx(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+                assert!(!self.busy, "DMA TX started while previous DMA in flight");
+                assert!(*self.dc.0.borrow(), "DC must stay HIGH during byte DMA");
+                self.busy = true;
+                self.dma_tx_transfers += 1;
+                self.wire_data.extend_from_slice(bytes);
+                Ok(())
+            }
+
+            fn wait_dma_idle(&mut self) -> Result<(), Self::Error> {
+                self.busy = false;
+                self.waits += 1;
+                Ok(())
+            }
+        }
+
+        let dc = DcState::default();
+        let mut drv = St7789Dma::without_rst(
+            DetailedSpiDma::new(dc.clone()),
+            TrackedDc(dc.clone()),
+            St7789Config::catcat_284x240(),
+        );
+
+        // Out-of-bounds window emits nothing.
+        assert!(
+            drv.begin_window(IRect::new(284, 0, 10, 10))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(drv.bus_mut().cmds.is_empty());
+
+        // Open ONE window (clipped x=-2..6 -> 0..6, y=10..20) and send N strips of varying sizes.
+        let clipped = drv.begin_window(IRect::new(-2, 10, 8, 10)).unwrap();
+        assert_eq!(clipped, IRect::new(0, 10, 6, 10));
+        assert!(*dc.0.borrow(), "begin_window must leave DC HIGH");
+        // CASET (4B) + RASET (4B) used 2 blocking data writes.
+        let header_data_writes = drv.bus_mut().direct_data_writes;
+        assert_eq!(header_data_writes, 2);
+        assert_eq!(drv.bus_mut().cmds, vec![0x2A, 0x2B, 0x2C]);
+
+        let mut dma_buf = [0u8; 1024];
+
+        // 0 px -> Empty no-op
+        assert_eq!(
+            drv.write_dma_strip(&[], &mut dma_buf).unwrap(),
+            DmaDispatch::Empty
+        );
+        assert_eq!(drv.bus_mut().direct_data_writes, header_data_writes);
+        assert_eq!(drv.bus_mut().dma_tx_transfers, 0);
+
+        // Exact small-packet upper bound: 32 px = 64 B (< DMA_MIN_BYTES = 65) -> DirectFifo
+        let strip_32: Vec<Rgb565> = (0..32).map(|i| Rgb565(0x1100 + i)).collect();
+        assert_eq!(
+            drv.write_dma_strip(&strip_32, &mut dma_buf).unwrap(),
+            DmaDispatch::DirectFifo
+        );
+        assert!(!drv.bus_mut().busy);
+        assert_eq!(drv.bus_mut().direct_data_writes, header_data_writes + 1);
+        assert_eq!(drv.bus_mut().dma_tx_transfers, 0);
+
+        // Exact large-packet lower bound: 33 px = 66 B (>= DMA_MIN_BYTES = 65) -> AsyncDma
+        let strip_33: Vec<Rgb565> = (0..33).map(|i| Rgb565(0x2200 + i)).collect();
+        assert_eq!(
+            drv.write_dma_strip(&strip_33, &mut dma_buf).unwrap(),
+            DmaDispatch::AsyncDma
+        );
+        assert!(drv.bus_mut().busy);
+        assert_eq!(drv.bus_mut().dma_tx_transfers, 1);
+        drv.wait_dma_idle().unwrap();
+
+        // Large burst (> 256 px): 300 px = 600 B -> AsyncDma
+        let strip_300: Vec<Rgb565> = (0..300).map(|i| Rgb565(0x3300 + i)).collect();
+        assert_eq!(
+            drv.write_dma_strip(&strip_300, &mut dma_buf).unwrap(),
+            DmaDispatch::AsyncDma
+        );
+        assert!(drv.bus_mut().busy);
+        assert_eq!(drv.bus_mut().dma_tx_transfers, 2);
+        drv.wait_dma_idle().unwrap();
+
+        // Raw byte boundary check: 64 B -> DirectFifo, 65 B (DMA_MIN_BYTES) -> AsyncDma
+        let mut raw_64 = [0u8; 64];
+        encode_rgb565_be(&strip_32, &mut raw_64);
+        assert_eq!(
+            drv.write_dma_bytes(&raw_64).unwrap(),
+            DmaDispatch::DirectFifo
+        );
+        assert_eq!(drv.bus_mut().direct_data_writes, header_data_writes + 2);
+        assert_eq!(drv.bus_mut().dma_tx_transfers, 2);
+
+        let raw_65 = [0xABu8; DMA_MIN_BYTES];
+        assert_eq!(drv.write_dma_bytes(&raw_65).unwrap(), DmaDispatch::AsyncDma);
+        assert_eq!(drv.bus_mut().dma_tx_transfers, 3);
+        drv.wait_dma_idle().unwrap();
+
+        // Oversized strip relative to small dma_buf (100 px into 80 B = 40 px dma_buf):
+        // chunks into 40 px (DMA + wait), 40 px (DMA + wait), 20 px (DirectFifo).
+        let strip_100: Vec<Rgb565> = (0..100).map(|i| Rgb565(0x4400 + i)).collect();
+        let mut small_dma_buf = [0u8; 80];
+        assert_eq!(
+            drv.write_dma_strip(&strip_100, &mut small_dma_buf).unwrap(),
+            DmaDispatch::DirectFifo
+        );
+        assert!(!drv.bus_mut().busy);
+        assert_eq!(drv.bus_mut().dma_tx_transfers, 5);
+        assert_eq!(drv.bus_mut().direct_data_writes, header_data_writes + 3);
+
+        // Verify CASET + RASET + RAMWR were emitted ONLY ONCE across all strips!
+        assert_eq!(drv.bus_mut().cmds, vec![0x2A, 0x2B, 0x2C]);
+
+        // Verify exact contiguous big-endian wire payload (CASET + RASET + all bursts in order).
+        let mut expected = vec![
+            0, 18, 0, 23, // CASET: x_offset=18, 0..=5 -> 18..=23
+            0, 10, 0, 19, // RASET: 10..=19
+        ];
+        for px in strip_32
+            .iter()
+            .chain(strip_33.iter())
+            .chain(strip_300.iter())
+        {
+            expected.extend_from_slice(&px.to_be_bytes());
+        }
+        expected.extend_from_slice(&raw_64);
+        expected.extend_from_slice(&raw_65);
+        for px in &strip_100 {
+            expected.extend_from_slice(&px.to_be_bytes());
+        }
+        assert_eq!(drv.bus_mut().wire_data, expected);
+    }
+
+    #[test]
+    fn st7789_dma_stream_window_ping_pong_and_damage_send_single_window_header() {
+        use core::convert::Infallible;
+        use embedded_hal::digital::{ErrorType as PinErr, OutputPin};
+        use ravomio_hal::{
+            AsyncSpiDma, St7789Config, St7789Dma, stream_damage_ping_pong,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Clone, Default)]
+        struct DcState(Rc<RefCell<bool>>);
+        struct TrackedDc(DcState);
+        impl PinErr for TrackedDc {
+            type Error = Infallible;
+        }
+        impl OutputPin for TrackedDc {
+            fn set_low(&mut self) -> Result<(), Self::Error> {
+                *self.0.0.borrow_mut() = false;
+                Ok(())
+            }
+            fn set_high(&mut self) -> Result<(), Self::Error> {
+                *self.0.0.borrow_mut() = true;
+                Ok(())
+            }
+        }
+
+        struct RecordingDma {
+            dc: DcState,
+            cmds: Vec<u8>,
+            wire_data: Vec<u8>,
+            fifo_pixel_writes: usize,
+            dma_tx_writes: usize,
+            dma_rgb565_writes: usize,
+            busy: bool,
+        }
+
+        impl RecordingDma {
+            fn new(dc: DcState) -> Self {
+                Self {
+                    dc,
+                    cmds: Vec::new(),
+                    wire_data: Vec::new(),
+                    fifo_pixel_writes: 0,
+                    dma_tx_writes: 0,
+                    dma_rgb565_writes: 0,
+                    busy: false,
+                }
+            }
+        }
+
+        impl AsyncSpiDma for RecordingDma {
+            type Error = Infallible;
+            fn write_blocking(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+                assert!(!self.busy);
+                if *self.dc.0.borrow() {
+                    self.wire_data.extend_from_slice(bytes);
+                    // Header params are 4 bytes; count pixel FIFO bursts separately after RAMWR.
+                    if self.cmds.last() == Some(&0x2C) {
+                        self.fifo_pixel_writes += 1;
+                    }
+                } else {
+                    self.cmds.extend_from_slice(bytes);
+                }
+                Ok(())
+            }
+            fn start_dma_rgb565_be(&mut self, pixels: &[Rgb565]) -> Result<(), Self::Error> {
+                assert!(!self.busy);
+                assert!(*self.dc.0.borrow());
+                self.busy = true;
+                self.dma_rgb565_writes += 1;
+                for px in pixels {
+                    self.wire_data.extend_from_slice(&px.to_be_bytes());
+                }
+                Ok(())
+            }
+            fn start_dma_tx(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+                assert!(!self.busy);
+                assert!(*self.dc.0.borrow());
+                self.busy = true;
+                self.dma_tx_writes += 1;
+                self.wire_data.extend_from_slice(bytes);
+                Ok(())
+            }
+            fn wait_dma_idle(&mut self) -> Result<(), Self::Error> {
+                self.busy = false;
+                Ok(())
+            }
+        }
+
+        // 1) Byte-buffer ping-pong over a 284x30 window with 284x12 (3408 px) DMA buffers:
+        // 3 strips (12, 12, 6 rows) all >= 65 B, ONLY ONE CASET+RASET+RAMWR!
+        let dc = DcState::default();
+        let mut drv = St7789Dma::without_rst(
+            RecordingDma::new(dc.clone()),
+            TrackedDc(dc),
+            St7789Config::catcat_284x240(),
+        );
+        let mut pixel_buf = vec![Rgb565::BLACK; 284 * 12];
+        let mut dma_a = vec![0u8; 284 * 12 * 2];
+        let mut dma_b = vec![0u8; 284 * 12 * 2];
+        let stats = drv
+            .stream_window_bytes_ping_pong(
+                IRect::new(0, 0, 284, 30),
+                &mut pixel_buf,
+                &mut dma_a,
+                &mut dma_b,
+                |stripe, out| {
+                    for (i, px) in out.iter_mut().enumerate() {
+                        *px = Rgb565(((stripe.y0 as u16) << 8) ^ (i as u16));
+                    }
+                },
+            )
+            .unwrap();
+
+        assert_eq!(stats.clipped, IRect::new(0, 0, 284, 30));
+        assert_eq!(stats.strips, 3);
+        assert_eq!(stats.dma_strips, 3);
+        assert_eq!(stats.direct_fifo_strips, 0);
+        assert_eq!(stats.overlapped_strips, 2);
+        assert_eq!(stats.pixels, 284 * 30);
+        assert_eq!(drv.bus_mut().cmds, vec![0x2A, 0x2B, 0x2C]);
+        assert_eq!(drv.bus_mut().dma_tx_writes, 3);
+        assert_eq!(drv.bus_mut().fifo_pixel_writes, 0);
+        assert!(!drv.bus_mut().busy);
+        // 8 header bytes (CASET+RASET) + 284*30*2 pixel bytes
+        assert_eq!(drv.bus_mut().wire_data.len(), 8 + 284 * 30 * 2);
+
+        // 2) Narrow 47x42 key dock fits in 1 single burst inside the 3408-px buffer!
+        drv.bus_mut().cmds.clear();
+        drv.bus_mut().wire_data.clear();
+        drv.bus_mut().dma_tx_writes = 0;
+        let dock_stats = drv
+            .stream_window_bytes_ping_pong(
+                IRect::new(12, 180, 47, 42),
+                &mut pixel_buf,
+                &mut dma_a,
+                &mut dma_b,
+                |_stripe, out| out.fill(Rgb565(0xF800)),
+            )
+            .unwrap();
+        assert_eq!(dock_stats.strips, 1);
+        assert_eq!(dock_stats.dma_strips, 1);
+        assert_eq!(dock_stats.overlapped_strips, 0);
+        assert_eq!(drv.bus_mut().cmds, vec![0x2A, 0x2B, 0x2C]);
+        assert_eq!(drv.bus_mut().dma_tx_writes, 1);
+
+        // 3) Tiny 8x3 chord (24 px = 48 B < DMA_MIN_BYTES) routes to FIFO with 0 DMA setups!
+        drv.bus_mut().cmds.clear();
+        drv.bus_mut().wire_data.clear();
+        drv.bus_mut().dma_tx_writes = 0;
+        drv.bus_mut().fifo_pixel_writes = 0;
+        let tiny_stats = drv
+            .stream_window_bytes_ping_pong(
+                IRect::new(4, 4, 8, 3),
+                &mut pixel_buf,
+                &mut dma_a,
+                &mut dma_b,
+                |_stripe, out| out.fill(Rgb565(0x07E0)),
+            )
+            .unwrap();
+        assert_eq!(tiny_stats.strips, 1);
+        assert_eq!(tiny_stats.direct_fifo_strips, 1);
+        assert_eq!(tiny_stats.dma_strips, 0);
+        assert_eq!(drv.bus_mut().cmds, vec![0x2A, 0x2B, 0x2C]);
+        assert_eq!(drv.bus_mut().fifo_pixel_writes, 1);
+        assert_eq!(drv.bus_mut().dma_tx_writes, 0);
+
+        // 4) StreamingDisplaySink via `stream_damage_ping_pong` sends 1 header per dirty rect
+        // across multi-strip frames (2 strips of 40x2 + 1 small tail strip of 40x1? Use 20x5 with 40-px buf -> 20x2 DMA + 20x2 DMA + 20x1 FIFO!).
+        drv.bus_mut().cmds.clear();
+        drv.bus_mut().wire_data.clear();
+        drv.bus_mut().dma_rgb565_writes = 0;
+        drv.bus_mut().fifo_pixel_writes = 0;
+        let mut dmg = DamageList::<2>::with_bounds(drv.bounds());
+        dmg.push(IRect::new(0, 0, 20, 5));
+        let mut buf_a = [Rgb565::BLACK; 40];
+        let mut buf_b = [Rgb565::BLACK; 40];
+        let dmg_stats = stream_damage_ping_pong(
+            &mut drv,
+            &dmg,
+            Color::WHITE,
+            &mut buf_a,
+            &mut buf_b,
+            |c| c.fill_rect(IRect::new(0, 0, 20, 5), Theme::DARK.accent),
+        )
+        .unwrap();
+        // 20x2 (40 px = 80 B -> DMA), 20x2 (40 px = 80 B -> DMA), 20x1 (20 px = 40 B -> FIFO)
+        assert_eq!(dmg_stats.strips, 3);
+        assert_eq!(dmg_stats.dma_strips, 2);
+        assert_eq!(dmg_stats.direct_fifo_strips, 1);
+        assert_eq!(dmg_stats.overlapped_strips, 2);
+        assert_eq!(dmg_stats.pixels, 100);
+        assert_eq!(drv.bus_mut().cmds, vec![0x2A, 0x2B, 0x2C]);
+        assert_eq!(drv.bus_mut().dma_rgb565_writes, 2);
+        assert_eq!(drv.bus_mut().fifo_pixel_writes, 1);
+        assert!(!drv.bus_mut().busy);
+    }
+
+    #[test]
+    fn adaptive_chunk_rows_and_rgb565_packers_cover_all_edge_cases() {
+        use ravomio_hal::{
+            St7789Config, adaptive_chunk_rows, encode_rgb565_be, swap_rgb565_be_in_place,
+        };
+
+        // 47x42 key dock inside 3408-px (284x12) buffer fits in 1 single burst (42 rows).
+        assert_eq!(adaptive_chunk_rows(3408, 47, 42), 42);
+        // 284x240 full screen inside 3408-px buffer chunks into 12-row strips (20 exact strips).
+        assert_eq!(adaptive_chunk_rows(3408, 284, 240), 12);
+        // Width exceeding buffer pixel capacity clamps to 1 row.
+        assert_eq!(adaptive_chunk_rows(100, 284, 240), 1);
+        assert_eq!(adaptive_chunk_rows(1, 284, 5), 1);
+        // Zero dimensions / zero buffer safely return 0.
+        assert_eq!(adaptive_chunk_rows(0, 47, 42), 0);
+        assert_eq!(adaptive_chunk_rows(3408, 0, 42), 0);
+        assert_eq!(adaptive_chunk_rows(3408, 47, 0), 0);
+
+        // St7789Config::chunk_rows clips to panel bounds.
+        let cfg = St7789Config::catcat_284x240();
+        assert_eq!(cfg.chunk_rows(3408, IRect::new(10, 10, 47, 42)), 42);
+        assert_eq!(cfg.chunk_rows(3408, IRect::new(0, 0, 284, 240)), 12);
+        assert_eq!(cfg.chunk_rows(3408, IRect::new(284, 0, 10, 10)), 0);
+
+        // Big-endian RGB565 encode + in-place swap round-trip.
+        let mut pixels = [Rgb565(0x1234), Rgb565(0xABCD), Rgb565(0x00FF)];
+        let mut bytes = [0u8; 6];
+        assert_eq!(encode_rgb565_be(&pixels, &mut bytes), 6);
+        assert_eq!(bytes, [0x12, 0x34, 0xAB, 0xCD, 0x00, 0xFF]);
+
+        // Odd/short output buffer truncates cleanly to whole pixels.
+        let mut short = [0u8; 5];
+        assert_eq!(encode_rgb565_be(&pixels, &mut short), 4);
+        assert_eq!(&short[..4], &[0x12, 0x34, 0xAB, 0xCD]);
+
+        swap_rgb565_be_in_place(&mut pixels);
+        assert_eq!(pixels, [Rgb565(0x3412), Rgb565(0xCDAB), Rgb565(0xFF00)]);
+        swap_rgb565_be_in_place(&mut pixels);
+        assert_eq!(pixels, [Rgb565(0x1234), Rgb565(0xABCD), Rgb565(0x00FF)]);
+    }
+
+    #[test]
+    fn csless_mode3_startup_enforces_exact_three_step_ordering_and_error_short_circuit() {
+        use embedded_hal::digital::{ErrorKind, ErrorType as PinErr, OutputPin};
+        use ravomio_hal::{CSLESS_MODE3_DUMMY_BYTE, HalError, init_csless_mode3_bus};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct FakePinErr;
+        impl embedded_hal::digital::Error for FakePinErr {
+            fn kind(&self) -> ErrorKind {
+                ErrorKind::Other
+            }
+        }
+
+        struct RecordingSckPin {
+            log: Rc<RefCell<Vec<&'static str>>>,
+            is_high: Rc<RefCell<bool>>,
+            fail_high: bool,
+        }
+
+        impl PinErr for RecordingSckPin {
+            type Error = FakePinErr;
+        }
+        impl OutputPin for RecordingSckPin {
+            fn set_low(&mut self) -> Result<(), Self::Error> {
+                *self.is_high.borrow_mut() = false;
+                self.log.borrow_mut().push("sck_low");
+                Ok(())
+            }
+            fn set_high(&mut self) -> Result<(), Self::Error> {
+                if self.fail_high {
+                    self.log.borrow_mut().push("sck_high_err");
+                    return Err(FakePinErr);
+                }
+                *self.is_high.borrow_mut() = true;
+                self.log.borrow_mut().push("sck_high");
+                Ok(())
+            }
+        }
+
+        // Happy path: exact 3-step order verified.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let is_high = Rc::new(RefCell::new(false));
+        let sck = RecordingSckPin {
+            log: log.clone(),
+            is_high: is_high.clone(),
+            fail_high: false,
+        };
+
+        let log_s2 = log.clone();
+        let high_s2 = is_high.clone();
+        let log_s3 = log.clone();
+        let bus: (&'static str, bool) = init_csless_mode3_bus(
+            sck,
+            move |dummy| -> Result<&'static str, &'static str> {
+                assert_eq!(dummy, CSLESS_MODE3_DUMMY_BYTE);
+                assert_eq!(dummy, 0x00);
+                assert!(
+                    *high_s2.borrow(),
+                    "SCK must already be driven HIGH before MOSI-only dummy byte"
+                );
+                log_s2.borrow_mut().push("mosi_only_dummy_0x00");
+                Ok("mosi_spi")
+            },
+            move |mosi_spi, sck_pin| -> Result<(&'static str, bool), &'static str> {
+                assert_eq!(mosi_spi, "mosi_spi");
+                assert!(*sck_pin.is_high.borrow());
+                log_s3.borrow_mut().push("attach_sck_and_dma");
+                Ok((mosi_spi, *sck_pin.is_high.borrow()))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(bus, ("mosi_spi", true));
+        assert_eq!(
+            *log.borrow(),
+            vec!["sck_high", "mosi_only_dummy_0x00", "attach_sck_and_dma"]
+        );
+
+        // Pin error in step 1 must short-circuit steps 2 and 3.
+        let log_err1 = Rc::new(RefCell::new(Vec::new()));
+        let sck_err = RecordingSckPin {
+            log: log_err1.clone(),
+            is_high: Rc::new(RefCell::new(false)),
+            fail_high: true,
+        };
+        let log_e1_s2 = log_err1.clone();
+        let log_e1_s3 = log_err1.clone();
+        let res1: Result<(), HalError<&'static str, FakePinErr>> = init_csless_mode3_bus(
+            sck_err,
+            move |_| {
+                log_e1_s2.borrow_mut().push("step2");
+                Ok(())
+            },
+            move |_, _| {
+                log_e1_s3.borrow_mut().push("step3");
+                Ok(())
+            },
+        );
+        assert_eq!(res1, Err(HalError::Pin(FakePinErr)));
+        assert_eq!(*log_err1.borrow(), vec!["sck_high_err"]);
+
+        // Bus error in step 2 must short-circuit step 3.
+        let log_err2 = Rc::new(RefCell::new(Vec::new()));
+        let sck_ok = RecordingSckPin {
+            log: log_err2.clone(),
+            is_high: Rc::new(RefCell::new(false)),
+            fail_high: false,
+        };
+        let log_e2_s2 = log_err2.clone();
+        let log_e2_s3 = log_err2.clone();
+        let res2: Result<(), HalError<&'static str, FakePinErr>> = init_csless_mode3_bus(
+            sck_ok,
+            move |_| {
+                log_e2_s2.borrow_mut().push("step2_err");
+                Err::<(), _>("spi_init_failed")
+            },
+            move |_, _| {
+                log_e2_s3.borrow_mut().push("step3");
+                Ok(())
+            },
+        );
+        assert_eq!(res2, Err(HalError::Bus("spi_init_failed")));
+        assert_eq!(*log_err2.borrow(), vec!["sck_high", "step2_err"]);
+    }
+
+    #[test]
+    fn rgb565_wire_order_and_in_place_swap_contract() {
+        use ravomio_hal::{
+            AsyncSpiDma, DMA_MIN_BYTES, DmaDispatch, HalError, St7789Config, St7789Dma,
+            encode_rgb565_be, swap_rgb565_be_in_place,
+        };
+
+        struct RecordingDma {
+            tx: Vec<u8>,
+            busy: bool,
+            fail_next: bool,
+        }
+
+        impl RecordingDma {
+            fn new() -> Self {
+                Self {
+                    tx: Vec::new(),
+                    busy: false,
+                    fail_next: false,
+                }
+            }
+        }
+
+        impl AsyncSpiDma for RecordingDma {
+            type Error = &'static str;
+
+            fn write_blocking(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err("fifo_err");
+                }
+                self.tx.extend_from_slice(bytes);
+                Ok(())
+            }
+
+            fn start_dma_tx(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err("dma_err");
+                }
+                self.tx.extend_from_slice(bytes);
+                self.busy = true;
+                Ok(())
+            }
+
+            fn start_dma_rgb565_be(&mut self, pixels: &[Rgb565]) -> Result<(), Self::Error> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err("dma_rgb565_err");
+                }
+                for px in pixels {
+                    self.tx.extend_from_slice(&px.to_be_bytes());
+                }
+                self.busy = true;
+                Ok(())
+            }
+
+            fn wait_dma_idle(&mut self) -> Result<(), Self::Error> {
+                self.busy = false;
+                Ok(())
+            }
+        }
+
+        struct NoopPin;
+        impl embedded_hal::digital::ErrorType for NoopPin {
+            type Error = core::convert::Infallible;
+        }
+        impl embedded_hal::digital::OutputPin for NoopPin {
+            fn set_low(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn set_high(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        // Red, Green, Blue, Black, White in standard RGB565.
+        let palette = [
+            Rgb565(0xF800), // red
+            Rgb565(0x07E0), // green
+            Rgb565(0x001F), // blue
+            Rgb565(0x0000), // black
+            Rgb565(0xFFFF), // white
+        ];
+
+        // Build an odd-length 33-pixel frame (66 bytes > DMA_MIN_BYTES = 64) to exercise DMA.
+        assert_eq!(DMA_MIN_BYTES, 65);
+        let dma_frame: Vec<Rgb565> = (0..33).map(|i| palette[i % palette.len()]).collect();
+        let mut host_be = vec![0u8; dma_frame.len() * 2];
+        assert_eq!(encode_rgb565_be(&dma_frame, &mut host_be), 66);
+
+        // Odd-length 5-pixel frame (10 bytes < DMA_MIN_BYTES) exercises direct FIFO.
+        let fifo_frame = palette.to_vec();
+        let mut fifo_host_be = [0u8; 10];
+        assert_eq!(encode_rgb565_be(&fifo_frame, &mut fifo_host_be), 10);
+        assert_eq!(
+            fifo_host_be,
+            [0xF8, 0x00, 0x07, 0xE0, 0x00, 0x1F, 0x00, 0x00, 0xFF, 0xFF]
+        );
+
+        let mut drv = St7789Dma::new(
+            RecordingDma::new(),
+            NoopPin,
+            NoopPin,
+            St7789Config::catcat_284x240(),
+        );
+        let mut dma_buf = [0u8; 128];
+
+        // Multi-frame reuse: FIFO and DMA produce identical wire bytes to host encode_rgb565_be
+        // on every frame, and never mutate caller pixel slices.
+        for _ in 0..3 {
+            drv.bus_mut().tx.clear();
+            assert_eq!(
+                drv.write_pixels_dma(&fifo_frame).unwrap(),
+                DmaDispatch::DirectFifo
+            );
+            assert_eq!(drv.bus_mut().tx.as_slice(), &fifo_host_be);
+
+            drv.bus_mut().tx.clear();
+            assert_eq!(
+                drv.write_dma_strip(&dma_frame, &mut dma_buf).unwrap(),
+                DmaDispatch::AsyncDma
+            );
+            drv.wait_dma_idle().unwrap();
+            assert_eq!(drv.bus_mut().tx.as_slice(), host_be.as_slice());
+        }
+        assert_eq!(fifo_frame, palette);
+
+        // Error paths also leave the caller's pixel slice untouched.
+        drv.bus_mut().fail_next = true;
+        assert_eq!(
+            drv.write_pixels_dma(&fifo_frame),
+            Err(HalError::Bus("fifo_err"))
+        );
+        assert_eq!(fifo_frame, palette);
+
+        drv.bus_mut().fail_next = true;
+        assert_eq!(
+            drv.write_dma_strip(&dma_frame, &mut dma_buf),
+            Err(HalError::Bus("dma_err"))
+        );
+        assert_eq!(dma_frame[..5], palette);
+
+        // In-place swap is an involution: single swap yields BE byte layout, double swap restores.
+        let mut swapped = palette;
+        swap_rgb565_be_in_place(&mut swapped);
+        assert_eq!(
+            swapped,
+            [
+                Rgb565(0x00F8),
+                Rgb565(0xE007),
+                Rgb565(0x1F00),
+                Rgb565(0x0000),
+                Rgb565(0xFFFF),
+            ]
+        );
+        swap_rgb565_be_in_place(&mut swapped);
+        assert_eq!(swapped, palette);
+    }
+}
