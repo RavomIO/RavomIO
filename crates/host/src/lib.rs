@@ -790,3 +790,5 @@ pub mod input;
 
 pub mod ime;
 pub use ime::{ImeEvent, ImeSession, ImeTransition};
+
+pub mod clipboard;
