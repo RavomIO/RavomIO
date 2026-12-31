@@ -1912,3 +1912,5 @@ pub mod stack_hwm;
 pub mod timebase;
 
 pub mod input_sync;
+
+pub mod msg;
