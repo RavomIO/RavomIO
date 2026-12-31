@@ -333,6 +333,118 @@ pub enum FrameMode {
     Idle,
 }
 
+/// Wake reason selected by [`FramePacer::next_idle_wait`] or [`FramePacer::next_poll_wait`].
+///
+/// When multiple idle deadlines expire at the exact same tick, [`IdleDeadlines::earliest`]
+/// resolves ties in deterministic priority order:
+/// `Input` > `Persist` > `Backlight` > `Comms` > `Timer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum IdleWakeReason {
+    /// Active animation frame pacing tick.
+    Animation,
+    /// Pending input event or debounce deadline.
+    Input,
+    /// Pending deferred Flash/NVS persistence flush.
+    Persist,
+    /// Pending backlight/PWM fade or timeout deadline.
+    Backlight,
+    /// Pending communication (BLE/USB/UART/SPI) deadline.
+    Comms,
+    /// Pending general-purpose software timer deadline.
+    Timer,
+    /// Polling fallback (no deadlines armed on a polling platform, or indefinite event wait).
+    IdlePoll,
+}
+
+/// Wait instruction returned by [`FramePacer::next_idle_wait`] for event-driven platforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum IdleWait {
+    /// Deadline already reached (`0` ticks remaining); dispatch immediately without sleeping.
+    WakeNow,
+    /// Sleep/yield for the specified number of ticks (active animation cadence).
+    WaitTicks(u64),
+    /// Block indefinitely until an external event/interrupt arrives (zero periodic wakeups).
+    WaitForEvent,
+    /// Block until an external event/interrupt arrives or the given ticks elapse, whichever
+    /// comes first.
+    WaitForEventOrTicks(u64),
+}
+
+/// Remaining tick deadlines for all idle wake sources.
+///
+/// Each field is `Some(remaining_ticks)` when a source has a pending deadline (`Some(0)` if due
+/// now), or `None` when that source has no armed deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct IdleDeadlines {
+    /// Input event or button debounce deadline.
+    pub input: Option<u64>,
+    /// Deferred persistence flush deadline (e.g. from [`DeferredPersist::remaining_ticks`]).
+    pub persist: Option<u64>,
+    /// Backlight fade/dim/off deadline.
+    pub backlight: Option<u64>,
+    /// Communication stack (BLE/USB/UART) deadline.
+    pub comms: Option<u64>,
+    /// General-purpose software timer deadline.
+    pub timer: Option<u64>,
+}
+
+impl IdleDeadlines {
+    /// Creates an empty deadline set with no armed wake sources.
+    #[inline]
+    pub const fn none() -> Self {
+        Self {
+            input: None,
+            persist: None,
+            backlight: None,
+            comms: None,
+            timer: None,
+        }
+    }
+
+    /// Returns the earliest armed deadline and its [`IdleWakeReason`], or `None` if all sources
+    /// are unarmed.
+    ///
+    /// Simultaneous deadlines break ties deterministically in order:
+    /// `Input` > `Persist` > `Backlight` > `Comms` > `Timer`.
+    #[inline]
+    pub const fn earliest(self) -> Option<(IdleWakeReason, u64)> {
+        let mut best: Option<(IdleWakeReason, u64)> = None;
+
+        if let Some(t) = self.input {
+            best = Some((IdleWakeReason::Input, t));
+        }
+        if let Some(t) = self.persist {
+            match best {
+                Some((_, b)) if b <= t => {}
+                _ => best = Some((IdleWakeReason::Persist, t)),
+            }
+        }
+        if let Some(t) = self.backlight {
+            match best {
+                Some((_, b)) if b <= t => {}
+                _ => best = Some((IdleWakeReason::Backlight, t)),
+            }
+        }
+        if let Some(t) = self.comms {
+            match best {
+                Some((_, b)) if b <= t => {}
+                _ => best = Some((IdleWakeReason::Comms, t)),
+            }
+        }
+        if let Some(t) = self.timer {
+            match best {
+                Some((_, b)) if b <= t => {}
+                _ => best = Some((IdleWakeReason::Timer, t)),
+            }
+        }
+
+        best
+    }
+}
+
 /// Active vs. idle dual-cadence frame and sleep scheduler.
 ///
 /// Decouples high-responsiveness animation pacing from idle power-saving sleep so UI loops
@@ -423,6 +535,72 @@ impl FramePacer {
             self.mode(animating),
             self.next_wait_ticks(animating, pending_persist),
         )
+    }
+
+    /// Computes the event-driven wait instruction using the earliest armed deadline across
+    /// input, persistence, backlight, comms, and timer sources.
+    ///
+    /// - When `animating` is `true`, always returns
+    ///   `(FrameMode::Active, IdleWakeReason::Animation, IdleWait::WaitTicks(active_yield_ticks))`.
+    /// - When `animating` is `false`:
+    ///   - If the earliest deadline is `0`, returns `IdleWait::WakeNow`.
+    ///   - If the earliest deadline is `> 0`, returns `IdleWait::WaitForEventOrTicks(ticks)` so
+    ///     an event-driven platform wakes on the earliest deadline or an incoming event/IRQ with
+    ///     zero unnecessary periodic wakeups.
+    ///   - If no deadline is armed, returns `(FrameMode::Idle, IdleWakeReason::IdlePoll, IdleWait::WaitForEvent)`.
+    #[inline]
+    pub const fn next_idle_wait(
+        &self,
+        animating: bool,
+        deadlines: IdleDeadlines,
+    ) -> (FrameMode, IdleWakeReason, IdleWait) {
+        if animating {
+            return (
+                FrameMode::Active,
+                IdleWakeReason::Animation,
+                IdleWait::WaitTicks(self.active_yield_ticks),
+            );
+        }
+        match deadlines.earliest() {
+            Some((reason, 0)) => (FrameMode::Idle, reason, IdleWait::WakeNow),
+            Some((reason, ticks)) => (FrameMode::Idle, reason, IdleWait::WaitForEventOrTicks(ticks)),
+            None => (
+                FrameMode::Idle,
+                IdleWakeReason::IdlePoll,
+                IdleWait::WaitForEvent,
+            ),
+        }
+    }
+
+    /// Polling-platform compatible variant of [`Self::next_idle_wait`].
+    ///
+    /// Clamps any idle wait to `idle_sleep_ticks` so platforms without interrupt-driven event
+    /// waiting still poll reliably at `idle_sleep_ticks` while waking on time for earlier
+    /// deadlines.
+    #[inline]
+    pub const fn next_poll_wait(
+        &self,
+        animating: bool,
+        deadlines: IdleDeadlines,
+    ) -> (FrameMode, IdleWakeReason, u64) {
+        if animating {
+            return (
+                FrameMode::Active,
+                IdleWakeReason::Animation,
+                self.active_yield_ticks,
+            );
+        }
+        match deadlines.earliest() {
+            Some((reason, ticks)) if ticks < self.idle_sleep_ticks => {
+                (FrameMode::Idle, reason, ticks)
+            }
+            Some((reason, _)) => (FrameMode::Idle, reason, self.idle_sleep_ticks),
+            None => (
+                FrameMode::Idle,
+                IdleWakeReason::IdlePoll,
+                self.idle_sleep_ticks,
+            ),
+        }
     }
 
     /// Returns `true` when it is safe to hand off to deep sleep (no animations, no held inputs,
@@ -759,6 +937,213 @@ mod tests {
         assert_eq!(
             pacer.schedule(false, persist.remaining_ticks(1_570_000)),
             (FrameMode::Idle, 20_000)
+        );
+    }
+
+    #[test]
+    fn idle_deadlines_earliest_and_tie_break_order() {
+        assert_eq!(IdleDeadlines::none().earliest(), None);
+
+        // Single sources.
+        let mut d = IdleDeadlines::none();
+        d.timer = Some(500);
+        assert_eq!(d.earliest(), Some((IdleWakeReason::Timer, 500)));
+
+        d.comms = Some(400);
+        assert_eq!(d.earliest(), Some((IdleWakeReason::Comms, 400)));
+
+        d.backlight = Some(300);
+        assert_eq!(d.earliest(), Some((IdleWakeReason::Backlight, 300)));
+
+        d.persist = Some(200);
+        assert_eq!(d.earliest(), Some((IdleWakeReason::Persist, 200)));
+
+        d.input = Some(100);
+        assert_eq!(d.earliest(), Some((IdleWakeReason::Input, 100)));
+
+        // Simultaneous tie-break order: Input > Persist > Backlight > Comms > Timer.
+        let all_equal = IdleDeadlines {
+            input: Some(50),
+            persist: Some(50),
+            backlight: Some(50),
+            comms: Some(50),
+            timer: Some(50),
+        };
+        assert_eq!(all_equal.earliest(), Some((IdleWakeReason::Input, 50)));
+
+        let no_input = IdleDeadlines {
+            input: None,
+            ..all_equal
+        };
+        assert_eq!(no_input.earliest(), Some((IdleWakeReason::Persist, 50)));
+
+        let no_persist = IdleDeadlines {
+            persist: None,
+            ..no_input
+        };
+        assert_eq!(
+            no_persist.earliest(),
+            Some((IdleWakeReason::Backlight, 50))
+        );
+
+        let no_backlight = IdleDeadlines {
+            backlight: None,
+            ..no_persist
+        };
+        assert_eq!(no_backlight.earliest(), Some((IdleWakeReason::Comms, 50)));
+
+        let only_timer = IdleDeadlines {
+            comms: None,
+            ..no_backlight
+        };
+        assert_eq!(only_timer.earliest(), Some((IdleWakeReason::Timer, 50)));
+    }
+
+    #[test]
+    fn frame_pacer_idle_wait_vs_poll_compatibility() {
+        let pacer = FramePacer::default_micros(); // 1 ms active, 16 ms idle
+
+        // No tasks and no animation: event-driven waits indefinitely (0 periodic wakeups).
+        assert_eq!(
+            pacer.next_idle_wait(false, IdleDeadlines::none()),
+            (
+                FrameMode::Idle,
+                IdleWakeReason::IdlePoll,
+                IdleWait::WaitForEvent
+            )
+        );
+        // Polling-platform fallback keeps sleeping at idle_sleep_ticks (16 ms).
+        assert_eq!(
+            pacer.next_poll_wait(false, IdleDeadlines::none()),
+            (FrameMode::Idle, IdleWakeReason::IdlePoll, 16_000)
+        );
+
+        // Input due immediately wakes with WakeNow.
+        let input_now = IdleDeadlines {
+            input: Some(0),
+            persist: Some(1_500_000),
+            ..IdleDeadlines::none()
+        };
+        assert_eq!(
+            pacer.next_idle_wait(false, input_now),
+            (FrameMode::Idle, IdleWakeReason::Input, IdleWait::WakeNow)
+        );
+        assert_eq!(
+            pacer.next_poll_wait(false, input_now),
+            (FrameMode::Idle, IdleWakeReason::Input, 0)
+        );
+
+        // Active animation always uses WaitTicks(active_yield_ticks).
+        assert_eq!(
+            pacer.next_idle_wait(true, input_now),
+            (
+                FrameMode::Active,
+                IdleWakeReason::Animation,
+                IdleWait::WaitTicks(1_000)
+            )
+        );
+        assert_eq!(
+            pacer.next_poll_wait(true, input_now),
+            (FrameMode::Active, IdleWakeReason::Animation, 1_000)
+        );
+
+        // Long deadline (1.5 s persist): event-driven sleeps full 1.5 s; polling clamps to 16 ms.
+        let long_persist = IdleDeadlines {
+            persist: Some(1_500_000),
+            ..IdleDeadlines::none()
+        };
+        assert_eq!(
+            pacer.next_idle_wait(false, long_persist),
+            (
+                FrameMode::Idle,
+                IdleWakeReason::Persist,
+                IdleWait::WaitForEventOrTicks(1_500_000)
+            )
+        );
+        assert_eq!(
+            pacer.next_poll_wait(false, long_persist),
+            (FrameMode::Idle, IdleWakeReason::Persist, 16_000)
+        );
+
+        // Short deadline (5 ms timer): both sleep exactly 5 ms.
+        let short_timer = IdleDeadlines {
+            timer: Some(5_000),
+            ..IdleDeadlines::none()
+        };
+        assert_eq!(
+            pacer.next_idle_wait(false, short_timer),
+            (
+                FrameMode::Idle,
+                IdleWakeReason::Timer,
+                IdleWait::WaitForEventOrTicks(5_000)
+            )
+        );
+        assert_eq!(
+            pacer.next_poll_wait(false, short_timer),
+            (FrameMode::Idle, IdleWakeReason::Timer, 5_000)
+        );
+    }
+
+    #[test]
+    fn virtual_clock_idle_wakeups_per_minute_and_deferred_persist() {
+        let pacer = FramePacer::default_micros(); // 1 ms active, 16 ms idle
+        let window_us: u64 = 60_000_000; // 1 minute
+
+        // 1. Completely idle minute: zero animation refreshes, zero periodic wakeups on event path.
+        let mut event_wakeups = 0u64;
+        let mut animation_refreshes = 0u64;
+        let (mode, reason, wait) = pacer.next_idle_wait(false, IdleDeadlines::none());
+        assert_eq!(mode, FrameMode::Idle);
+        assert_eq!(reason, IdleWakeReason::IdlePoll);
+        assert_eq!(wait, IdleWait::WaitForEvent);
+        if mode == FrameMode::Active {
+            animation_refreshes += 1;
+        }
+        assert_eq!(event_wakeups, 0);
+        assert_eq!(animation_refreshes, 0);
+
+        // Polling path over the same 1-minute idle window wakes every 16 ms (3750 wakeups/min).
+        let mut poll_now = 0u64;
+        let mut poll_wakeups = 0u64;
+        while poll_now < window_us {
+            let (_m, _r, ticks) = pacer.next_poll_wait(false, IdleDeadlines::none());
+            poll_now += ticks;
+            poll_wakeups += 1;
+        }
+        assert_eq!(poll_wakeups, 3_750);
+
+        // 2. Idle minute with a single deferred persist edit at t = 0 (1.5 s debounce):
+        //    event-driven wakes exactly ONCE at t = 1_500_000 us, flushes, then WaitForEvent.
+        let mut persist = DeferredPersist::new(1_500_000);
+        persist.mark_dirty(0);
+        let mut now = 0u64;
+        let deadlines = IdleDeadlines {
+            persist: persist.remaining_ticks(now),
+            ..IdleDeadlines::none()
+        };
+        let (_m, reason, wait) = pacer.next_idle_wait(false, deadlines);
+        assert_eq!(reason, IdleWakeReason::Persist);
+        assert_eq!(wait, IdleWait::WaitForEventOrTicks(1_500_000));
+        if let IdleWait::WaitForEventOrTicks(dt) = wait {
+            now += dt;
+            event_wakeups += 1;
+        }
+        assert_eq!(now, 1_500_000);
+        assert!(persist.should_flush(now, false, false));
+        persist.mark_clean();
+        assert_eq!(event_wakeups, 1);
+
+        let after_flush = IdleDeadlines {
+            persist: persist.remaining_ticks(now),
+            ..IdleDeadlines::none()
+        };
+        assert_eq!(
+            pacer.next_idle_wait(false, after_flush),
+            (
+                FrameMode::Idle,
+                IdleWakeReason::IdlePoll,
+                IdleWait::WaitForEvent
+            )
         );
     }
 }
