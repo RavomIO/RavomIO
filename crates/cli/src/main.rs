@@ -1,3 +1,4 @@
+mod monitor;
 mod terminal;
 mod timings;
 
@@ -116,6 +117,15 @@ enum Action {
         port: Option<String>,
         #[arg(short, long, value_parser = clap::value_parser!(u32).range(1..))]
         baud: Option<u32>,
+        /// 断连后启用有界重连（仅对可确认身份的原设备恢复）
+        #[arg(long)]
+        reconnect: bool,
+        /// 有界重连最大尝试次数（仅配合 --reconnect 使用）
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
+        max_retries: u64,
+        /// 重连探测间隔毫秒数（仅配合 --reconnect 使用）
+        #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u64).range(1..))]
+        reconnect_interval_ms: u64,
     },
     /// 清理 Cargo 构建产物（保留工程源码）
     #[command(visible_alias = "c")]
@@ -893,13 +903,45 @@ fn run_cli() -> Result<()> {
                 upload(opts, true)
             }
         }
-        Action::Monitor { port, baud } => {
+        Action::Monitor {
+            port,
+            baud,
+            reconnect,
+            max_retries,
+            reconnect_interval_ms,
+        } => {
             let project = load_project_guided()?;
-            execute(
-                device("monitor", port)
-                    .arg("--monitor-baud")
-                    .arg(baud.unwrap_or(project.monitor_baud).to_string()),
-            )
+            let baud = baud.unwrap_or(project.monitor_baud);
+            if !reconnect {
+                return execute(
+                    device("monitor", port)
+                        .arg("--monitor-baud")
+                        .arg(baud.to_string()),
+                );
+            }
+            let port_name = port.ok_or_else(|| {
+                anyhow!(GuidedError {
+                    summary: "启用 `--reconnect` 时必须通过 `--port` 指定原设备端口".into(),
+                    details: vec!["避免在多设备环境下误重连到其他串口。".into()],
+                    hint: Some("示例：mio monitor --port /dev/ttyACM0 --reconnect".into()),
+                })
+            })?;
+            let policy = monitor::ReconnectPolicy {
+                enabled: true,
+                max_retries: max_retries as usize,
+                interval: std::time::Duration::from_millis(reconnect_interval_ms),
+            };
+            let report = monitor::EspflashMonitorBackend::run_with_policy(&port_name, baud, policy)?;
+            match report.stop_reason {
+                monitor::MonitorStopReason::CleanExit => Ok(()),
+                monitor::MonitorStopReason::Interrupted => bail!("用户中断监视，已停止重连并释放句柄"),
+                monitor::MonitorStopReason::RetriesExhausted { attempts } => {
+                    bail!("已达到最大重连次数（{attempts}），已停止并释放句柄")
+                }
+                monitor::MonitorStopReason::PortOccupied { reason, .. }
+                | monitor::MonitorStopReason::IdentityUnconfirmed { reason }
+                | monitor::MonitorStopReason::DisconnectedNoReconnect { reason } => bail!("{reason}"),
+            }
         }
         Action::Clean => {
             load_project_guided()?;
