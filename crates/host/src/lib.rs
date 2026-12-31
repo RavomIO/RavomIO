@@ -899,3 +899,5 @@ pub mod soak;
 pub mod snapshot;
 
 pub mod trace_shrink;
+
+pub mod inspector;
