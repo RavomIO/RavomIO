@@ -4,8 +4,210 @@
 //! - u8g2-style 8-pixel vertical pages (`PageIter`) for 1-bit OLEDs (e.g. 128 bytes for 128x64)
 //! - horizontal row strips (`StripIter`) for SPI TFTs (e.g. 4 rows = 2272 bytes for 284x240 RGB565)
 //! - direct dirty rectangles for Linux `/dev/fb0`, DRM/KMS, and desktop surfaces
+//! - framebuffer repaint history tracking (`RepaintBufferType`, `DamageHistory`) for
+//!   new, reused, and swapped full framebuffers without heap allocation
 
 use crate::IRect;
+
+/// Describes what image contents a target framebuffer retains before a frame is rendered,
+/// analogous to Slint's `RepaintBufferType`.
+///
+/// SPI temporary strip buffers do not retain a full frame and must use [`Self::NewBuffer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum RepaintBufferType {
+    /// Fresh, uninitialized, or temporary strip buffer with no full-frame history.
+    /// Every frame requires a full redraw.
+    #[default]
+    NewBuffer,
+    /// Single persistent full framebuffer reused across frames.
+    ReusedBuffer,
+    /// Double-buffered alternating full framebuffers (ping-pong swap).
+    /// Tracks committed damage per buffer so the returning back buffer repairs stale pixels.
+    SwappedBuffers,
+}
+
+/// Fixed-capacity, allocation-free damage history tracker for full framebuffers.
+///
+/// For [`RepaintBufferType::NewBuffer`] (including temporary SPI strips), no history is
+/// tracked and every frame requests a full redraw.
+///
+/// For [`RepaintBufferType::ReusedBuffer`], the buffer retains the previous committed frame,
+/// so only the current frame's damage (plus any unpresented skipped damage) is needed.
+///
+/// For [`RepaintBufferType::SwappedBuffers`], two slots track the damage committed since
+/// each buffer was last presented. On commit failure, do not call [`Self::commit_frame`];
+/// instead call [`Self::abort_frame`] so pending damage is retained for the next attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamageHistory<const N: usize> {
+    buffer_type: RepaintBufferType,
+    size: (i32, i32),
+    /// Index of the current back buffer (`0` or `1` for `SwappedBuffers`, always `0` otherwise).
+    back: usize,
+    /// Per-buffer damage accumulated since that buffer was last successfully committed.
+    pending: [DamageList<N>; 2],
+    /// Whether each buffer slot has unknown/invalid contents requiring a full redraw.
+    invalidated: [bool; 2],
+}
+
+impl<const N: usize> DamageHistory<N> {
+    /// Creates a new damage history tracker for the given `buffer_type`.
+    ///
+    /// All buffer slots start invalidated so the first frame rendered into each buffer
+    /// performs a full redraw.
+    pub const fn new(buffer_type: RepaintBufferType) -> Self {
+        Self {
+            buffer_type,
+            size: (0, 0),
+            back: 0,
+            pending: [DamageList::new(), DamageList::new()],
+            invalidated: [true, true],
+        }
+    }
+
+    /// Returns the configured buffer retention strategy.
+    #[inline]
+    pub const fn buffer_type(&self) -> RepaintBufferType {
+        self.buffer_type
+    }
+
+    /// Returns `true` if this tracker maintains full-frame history (`ReusedBuffer` or
+    /// `SwappedBuffers`). Temporary SPI strips use `NewBuffer` and return `false`.
+    #[inline]
+    pub const fn uses_full_frame_history(&self) -> bool {
+        !matches!(self.buffer_type, RepaintBufferType::NewBuffer)
+    }
+
+    /// Returns the index of the current back buffer (`0` or `1`).
+    #[inline]
+    pub const fn back_buffer_index(&self) -> usize {
+        self.back
+    }
+
+    /// Marks all buffer slots invalid so the next frame into each buffer does a full redraw.
+    pub fn invalidate(&mut self) {
+        self.invalidated = [true, true];
+        self.pending[0].clear();
+        self.pending[1].clear();
+    }
+
+    /// Computes the dirty regions that must be repainted into the current back buffer for a
+    /// frame of size `(width, height)` with `frame_damage` since the last rendered scene state.
+    ///
+    /// If the framebuffer dimensions changed, the back buffer is invalidated, or the buffer
+    /// type is [`RepaintBufferType::NewBuffer`], returns the full frame rectangle.
+    pub fn begin_frame(
+        &mut self,
+        width: i32,
+        height: i32,
+        frame_damage: &DamageList<N>,
+    ) -> DamageList<N> {
+        let full = IRect::new(0, 0, width, height);
+        let mut out = DamageList::with_bounds(full);
+        if full.is_empty() {
+            return out;
+        }
+
+        if self.size != (width, height) {
+            self.size = (width, height);
+            self.invalidate();
+        }
+
+        match self.buffer_type {
+            RepaintBufferType::NewBuffer => {
+                out.push(full);
+                out
+            }
+            RepaintBufferType::ReusedBuffer => {
+                if self.invalidated[0] {
+                    out.push(full);
+                } else {
+                    for &r in self.pending[0].as_slice() {
+                        out.push(r);
+                    }
+                    for &r in frame_damage.as_slice() {
+                        out.push(r);
+                    }
+                }
+                out
+            }
+            RepaintBufferType::SwappedBuffers => {
+                if self.invalidated[self.back] {
+                    out.push(full);
+                } else {
+                    for &r in self.pending[self.back].as_slice() {
+                        out.push(r);
+                    }
+                    for &r in frame_damage.as_slice() {
+                        out.push(r);
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Records that the current back buffer was successfully presented with `frame_damage`
+    /// representing the scene changes since the previous scene state.
+    ///
+    /// For [`RepaintBufferType::SwappedBuffers`], this marks the back buffer clean, adds
+    /// `frame_damage` to the other buffer's pending history, and swaps the back buffer index.
+    pub fn commit_frame(&mut self, width: i32, height: i32, frame_damage: &DamageList<N>) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        if self.size != (width, height) {
+            self.size = (width, height);
+            self.invalidate();
+        }
+
+        match self.buffer_type {
+            RepaintBufferType::NewBuffer => {}
+            RepaintBufferType::ReusedBuffer => {
+                self.pending[0].clear();
+                self.invalidated[0] = false;
+            }
+            RepaintBufferType::SwappedBuffers => {
+                let current = self.back;
+                let other = 1 - current;
+                self.pending[current].clear();
+                self.invalidated[current] = false;
+                if !self.invalidated[other] {
+                    for &r in frame_damage.as_slice() {
+                        self.pending[other].push(r);
+                    }
+                }
+                self.back = other;
+            }
+        }
+    }
+
+    /// Records that a frame with `frame_damage` was skipped or failed to commit.
+    ///
+    /// Does not swap buffers and preserves all pending history by accumulating `frame_damage`
+    /// into every valid buffer slot.
+    pub fn abort_frame(&mut self, frame_damage: &DamageList<N>) {
+        match self.buffer_type {
+            RepaintBufferType::NewBuffer => {}
+            RepaintBufferType::ReusedBuffer => {
+                if !self.invalidated[0] {
+                    for &r in frame_damage.as_slice() {
+                        self.pending[0].push(r);
+                    }
+                }
+            }
+            RepaintBufferType::SwappedBuffers => {
+                for slot in 0..2 {
+                    if !self.invalidated[slot] {
+                        for &r in frame_damage.as_slice() {
+                            self.pending[slot].push(r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Fixed-capacity list of physical-pixel dirty rectangles, with zero heap allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,5 +456,156 @@ impl Iterator for PageIter {
                 y1,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene_pixel(frame: usize, x: i32, y: i32) -> u8 {
+        // Simple deterministic scene with a moving sprite and a toggleable box.
+        let bg = ((frame % 3) as u8) + 1;
+        let mover_x = ((frame * 3) % 40) as i32;
+        let mover_y = ((frame * 2) % 24) as i32;
+        if IRect::new(mover_x, mover_y, 8, 6).contains(x, y) {
+            return 200;
+        }
+        // Box present on most frames, deleted between frames 30..45 and 80..95.
+        let show_box = !((30..45).contains(&frame) || (80..95).contains(&frame));
+        if show_box && IRect::new(12, 8, 10, 10).contains(x, y) {
+            return 120;
+        }
+        bg
+    }
+
+    fn scene_rect_diff(prev: usize, curr: usize, w: i32, h: i32) -> DamageList<8> {
+        let mut d = DamageList::with_bounds(IRect::new(0, 0, w, h));
+        // Compute tight bounding boxes of moving sprite and toggleable box.
+        let mx0 = ((prev * 3) % 40) as i32;
+        let my0 = ((prev * 2) % 24) as i32;
+        let mx1 = ((curr * 3) % 40) as i32;
+        let my1 = ((curr * 2) % 24) as i32;
+        d.push(IRect::new(mx0, my0, 8, 6));
+        d.push(IRect::new(mx1, my1, 8, 6));
+        if prev % 3 != curr % 3 {
+            // Background color changed across the whole frame.
+            d.push(IRect::new(0, 0, w, h));
+        } else {
+            let b0 = !((30..45).contains(&prev) || (80..95).contains(&prev));
+            let b1 = !((30..45).contains(&curr) || (80..95).contains(&curr));
+            if b0 != b1 {
+                d.push(IRect::new(12, 8, 10, 10));
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn new_buffer_always_full_redraw_and_no_history() {
+        let mut hist = DamageHistory::<8>::new(RepaintBufferType::NewBuffer);
+        assert!(!hist.uses_full_frame_history());
+        let mut small = DamageList::new();
+        small.push(IRect::new(2, 2, 4, 4));
+        let req = hist.begin_frame(32, 24, &small);
+        assert_eq!(req.as_slice(), &[IRect::new(0, 0, 32, 24)]);
+        hist.commit_frame(32, 24, &small);
+        let req2 = hist.begin_frame(32, 24, &small);
+        assert_eq!(req2.as_slice(), &[IRect::new(0, 0, 32, 24)]);
+    }
+
+    #[test]
+    fn swapped_buffers_120_frames_match_full_redraw() {
+        let mut hist = DamageHistory::<8>::new(RepaintBufferType::SwappedBuffers);
+        assert!(hist.uses_full_frame_history());
+
+        let mut w = 64i32;
+        let mut h = 40i32;
+        let mut bufs: [std::vec::Vec<u8>; 2] = [
+            std::vec![0u8; (w * h) as usize],
+            std::vec![0u8; (w * h) as usize],
+        ];
+        let mut last_scene = 0usize;
+        let mut total_painted_pixels: u64 = 0;
+        let mut total_full_pixels: u64 = 0;
+
+        for frame in 1..=120usize {
+            // Dimension change at frame 60.
+            if frame == 60 {
+                w = 80;
+                h = 48;
+                bufs[0] = std::vec![0u8; (w * h) as usize];
+                bufs[1] = std::vec![0u8; (w * h) as usize];
+            }
+
+            let delta = scene_rect_diff(last_scene, frame, w, h);
+
+            // Simulate skipped frames (no present).
+            if matches!(frame, 17 | 18 | 50 | 91) {
+                hist.abort_frame(&delta);
+                last_scene = frame;
+                continue;
+            }
+
+            let repaint = hist.begin_frame(w, h, &delta);
+            let back = hist.back_buffer_index();
+            for r in repaint.as_slice() {
+                for y in r.y0..r.y1 {
+                    for x in r.x0..r.x1 {
+                        bufs[back][(y * w + x) as usize] = scene_pixel(frame, x, y);
+                        total_painted_pixels += 1;
+                    }
+                }
+            }
+            total_full_pixels += (w * h) as u64;
+
+            // Simulate commit failure.
+            if matches!(frame, 25 | 73 | 105) {
+                hist.abort_frame(&delta);
+                last_scene = frame;
+                continue;
+            }
+
+            hist.commit_frame(w, h, &delta);
+            last_scene = frame;
+
+            // Verify presented front buffer matches full redraw pixel-for-pixel.
+            for y in 0..h {
+                for x in 0..w {
+                    assert_eq!(
+                        bufs[back][(y * w + x) as usize],
+                        scene_pixel(frame, x, y),
+                        "mismatch at frame {frame} ({x}, {y})"
+                    );
+                }
+            }
+        }
+
+        assert!(total_painted_pixels <= total_full_pixels);
+        let history_bytes = core::mem::size_of::<DamageHistory<8>>();
+        assert!(history_bytes > 0);
+    }
+
+    #[test]
+    fn reused_buffer_retains_pending_on_abort() {
+        let mut hist = DamageHistory::<8>::new(RepaintBufferType::ReusedBuffer);
+        assert!(hist.uses_full_frame_history());
+
+        let mut d1 = DamageList::new();
+        d1.push(IRect::new(0, 0, 10, 10));
+        let r1 = hist.begin_frame(32, 32, &d1);
+        assert_eq!(r1.as_slice(), &[IRect::new(0, 0, 32, 32)]);
+        hist.commit_frame(32, 32, &d1);
+
+        let mut d2 = DamageList::new();
+        d2.push(IRect::new(4, 4, 6, 6));
+        hist.abort_frame(&d2);
+
+        let mut d3 = DamageList::new();
+        d3.push(IRect::new(20, 20, 4, 4));
+        let r3 = hist.begin_frame(32, 32, &d3);
+        assert_eq!(r3.len(), 2);
+        assert!(r3.as_slice().contains(&IRect::new(4, 4, 6, 6)));
+        assert!(r3.as_slice().contains(&IRect::new(20, 20, 4, 4)));
     }
 }
