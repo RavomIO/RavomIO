@@ -19,6 +19,7 @@
 
 #![no_std]
 
+pub mod isr_queue;
 pub mod runtime;
 
 use core::convert::Infallible;
