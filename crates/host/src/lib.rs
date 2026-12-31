@@ -13,6 +13,9 @@
 pub mod hot_reload;
 #[cfg(target_os = "linux")]
 pub mod linux_fb;
+pub mod visibility;
+
+pub use visibility::{PresentPlan, VisibilityController, VisibilityMetrics, VisibilityState};
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -481,6 +484,7 @@ where
         cursor_pos: (f64, f64),
         win_size: (u32, u32),
         show_dirty_overlay: bool,
+        visibility: VisibilityController,
     }
 
     impl<F, K> App<'_, F, K>
@@ -489,16 +493,27 @@ where
         F: FnMut(&mut OsPal, &mut WindowContext<'_>),
     {
         fn render_and_present(&mut self, event_loop: &ActiveEventLoop) {
+            let plan = self.visibility.prepare_present(self.pal.now_ms() as u64);
+            if !plan.should_present {
+                return;
+            }
             let (Some(window), Some(surface)) = (self.window.as_ref(), self.surface.as_mut())
             else {
                 return;
             };
             let size = window.inner_size();
-            let w = size.width.max(1);
-            let h = size.height.max(1);
+            if size.width == 0 || size.height == 0 {
+                self.visibility.on_resized(size.width, size.height);
+                return;
+            }
+            let w = size.width;
+            let h = size.height;
+            let resized = self.win_size != (w, h);
             self.win_size = (w, h);
 
-            let _ = surface.resize(NonZeroU32::new(w).unwrap(), NonZeroU32::new(h).unwrap());
+            if resized || plan.rebuild_surface {
+                let _ = surface.resize(NonZeroU32::new(w).unwrap(), NonZeroU32::new(h).unwrap());
+            }
 
             let mut should_exit = false;
             {
@@ -530,6 +545,7 @@ where
     {
         fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
             if matches!(cause, StartCause::ResumeTimeReached { .. })
+                && self.visibility.should_request_redraw()
                 && let Some(w) = self.window.as_ref()
             {
                 w.request_redraw();
@@ -592,11 +608,26 @@ where
                     self.pal.push_event(PalEvent::Quit);
                     event_loop.exit();
                 }
-                WindowEvent::Resized(sz) => {
-                    self.win_size = (sz.width.max(1), sz.height.max(1));
-                    self.pal.push_event(PalEvent::RedrawRequested);
-                    if let Some(w) = self.window.as_ref() {
+                WindowEvent::Focused(focused) => {
+                    self.visibility.on_focus_changed(focused);
+                }
+                WindowEvent::Occluded(occluded) => {
+                    self.visibility.on_occluded_changed(occluded);
+                    if !occluded
+                        && let Some(w) = self.window.as_ref()
+                    {
+                        self.pal.push_event(PalEvent::RedrawRequested);
                         w.request_redraw();
+                    }
+                }
+                WindowEvent::Resized(sz) => {
+                    self.visibility.on_resized(sz.width, sz.height);
+                    if sz.width > 0 && sz.height > 0 {
+                        self.win_size = (sz.width, sz.height);
+                        self.pal.push_event(PalEvent::RedrawRequested);
+                        if let Some(w) = self.window.as_ref() {
+                            w.request_redraw();
+                        }
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {
@@ -685,6 +716,7 @@ where
         cursor_pos: (0.0, 0.0),
         win_size: (720, 520),
         show_dirty_overlay,
+        visibility: VisibilityController::new(),
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
