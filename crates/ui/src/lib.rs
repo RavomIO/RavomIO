@@ -278,3 +278,9 @@ pub use event_queue::{
 
 pub mod slab;
 pub use slab::{DecodeError, DecodePriority, SlabError, SlabLease, SlabPool, SlabStats};
+
+pub mod feedback;
+pub use feedback::{
+    FeedbackDispatcher, FeedbackKind, FeedbackPolicy, FeedbackSink, FeedbackStats,
+    MAX_INPUT_WAIT_MS, NonBlockingPulse, NullFeedback, PulseSpec,
+};

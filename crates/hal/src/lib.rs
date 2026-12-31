@@ -1918,3 +1918,6 @@ pub mod msg;
 pub mod workqueue;
 
 pub mod log_ratelimit;
+
+pub mod feedback;
+pub use feedback::GpioFeedback;
