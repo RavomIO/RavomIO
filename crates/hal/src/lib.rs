@@ -2135,3 +2135,5 @@ pub mod wake;
 pub mod heap_probe;
 
 pub mod boot;
+
+pub mod vscroll;
