@@ -31,7 +31,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 use ravomio_ui::IRect;
-use ravomio_ui::pal::{Pal, PalEvent};
+use ravomio_ui::pal::{InteractionTiming, Pal, PalEvent};
 use ravomio_ui::pixel::{Rgb565, Xrgb8888};
 use ravomio_ui::render::{DisplaySink, MonoPageSink};
 
@@ -334,6 +334,7 @@ pub struct OsPal {
     fb: OsFramebuffer,
     epoch: Instant,
     virtual_ms: Option<u32>,
+    interaction_timing: InteractionTiming,
     events: VecDeque<PalEvent>,
 }
 
@@ -344,6 +345,7 @@ impl OsPal {
             fb: OsFramebuffer::new(width, height),
             epoch: Instant::now(),
             virtual_ms: None,
+            interaction_timing: InteractionTiming::DEFAULT,
             events: VecDeque::with_capacity(32),
         }
     }
@@ -354,8 +356,28 @@ impl OsPal {
             fb: OsFramebuffer::new(width, height),
             epoch: Instant::now(),
             virtual_ms: Some(initial_ms),
+            interaction_timing: InteractionTiming::DEFAULT,
             events: VecDeque::with_capacity(32),
         }
+    }
+
+    /// Sets the platform-injected interaction timing policy (double-click & cursor blink).
+    #[inline]
+    pub fn set_interaction_timing(&mut self, timing: InteractionTiming) {
+        self.interaction_timing = timing;
+    }
+
+    /// Builder-style override for the platform-injected interaction timing policy.
+    #[inline]
+    pub fn with_interaction_timing(mut self, timing: InteractionTiming) -> Self {
+        self.interaction_timing = timing;
+        self
+    }
+
+    /// Current platform-injected interaction timing policy.
+    #[inline]
+    pub fn interaction_timing(&self) -> InteractionTiming {
+        self.interaction_timing
     }
 
     /// Sets the deterministic virtual clock timestamp in milliseconds.
@@ -413,6 +435,11 @@ impl Pal for OsPal {
     #[inline]
     fn poll_event(&mut self) -> Result<Option<PalEvent>, Self::InputError> {
         Ok(self.events.pop_front())
+    }
+
+    #[inline]
+    fn interaction_timing(&self) -> InteractionTiming {
+        self.interaction_timing
     }
 }
 
@@ -763,4 +790,45 @@ fn adler32(data: &[u8]) -> u32 {
         b = (b + a) % 65_521;
     }
     (b << 16) | a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ravomio_ui::pal::{CursorBlinkPolicy, DoubleClickDetector};
+
+    #[test]
+    fn os_pal_injects_interaction_timing_and_preserves_virtual_time_behavior() {
+        let custom = InteractionTiming::DEFAULT
+            .with_double_click_interval_ms(250)
+            .with_blink_disabled();
+
+        let mut pal = OsPal::new_virtual(128, 64, 1_000).with_interaction_timing(custom);
+        assert_eq!(Pal::interaction_timing(&pal), custom);
+        assert_eq!(pal.interaction_timing().cursor_blink, CursorBlinkPolicy::Disabled);
+        assert_eq!(pal.interaction_timing().cursor_blink.next_blink_delay_ms(true, 0), None);
+
+        // Replay click sequence at virtual timestamps; behavior depends only on virtual clock,
+        // not wall-clock or simulation speed multiplier.
+        let mut detector = DoubleClickDetector::new();
+        assert!(!detector.record_click(pal.now_ms(), pal.interaction_timing()));
+        pal.advance_ms(250);
+        assert!(detector.record_click(pal.now_ms(), pal.interaction_timing()));
+
+        // Override at runtime
+        let periodic = InteractionTiming::DEFAULT.with_cursor_blink_period_ms(800);
+        pal.set_interaction_timing(periodic);
+        assert_eq!(
+            Pal::interaction_timing(&pal)
+                .cursor_blink
+                .next_blink_delay_ms(true, 100),
+            Some(300)
+        );
+        assert_eq!(
+            Pal::interaction_timing(&pal)
+                .cursor_blink
+                .next_blink_delay_ms(false, 100),
+            None
+        );
+    }
 }
