@@ -19,6 +19,7 @@
 
 #![no_std]
 
+pub mod flush_wait;
 pub mod runtime;
 
 use core::convert::Infallible;
