@@ -1,3 +1,4 @@
+mod monitor_log;
 mod terminal;
 mod timings;
 
@@ -116,6 +117,18 @@ enum Action {
         port: Option<String>,
         #[arg(short, long, value_parser = clap::value_parser!(u32).range(1..))]
         baud: Option<u32>,
+        /// 将串口原始字节按容量轮转写入日志文件（保持终端解码与原始字节分离）
+        #[arg(long)]
+        log: Option<PathBuf>,
+        /// 单个日志文件的最大字节数（默认 1 MiB）
+        #[arg(long, default_value_t = monitor_log::DEFAULT_MAX_BYTES, value_parser = clap::value_parser!(u64).range(1..))]
+        log_max_bytes: u64,
+        /// 保留的历史轮转文件数量（默认 5）
+        #[arg(long, default_value_t = monitor_log::DEFAULT_MAX_FILES)]
+        log_max_files: usize,
+        /// 在终端输出每行前添加时间戳（不影响原始字节日志）
+        #[arg(long)]
+        log_timestamp: bool,
     },
     /// 清理 Cargo 构建产物（保留工程源码）
     #[command(visible_alias = "c")]
@@ -893,13 +906,65 @@ fn run_cli() -> Result<()> {
                 upload(opts, true)
             }
         }
-        Action::Monitor { port, baud } => {
+        Action::Monitor {
+            port,
+            baud,
+            log,
+            log_max_bytes,
+            log_max_files,
+            log_timestamp,
+        } => {
             let project = load_project_guided()?;
-            execute(
-                device("monitor", port)
-                    .arg("--monitor-baud")
-                    .arg(baud.unwrap_or(project.monitor_baud).to_string()),
-            )
+            let mut cmd = device("monitor", port);
+            cmd.arg("--monitor-baud")
+                .arg(baud.unwrap_or(project.monitor_baud).to_string());
+            if let Some(log_path) = log {
+                use std::io::Read;
+                let raw_log = monitor_log::RotatingRawLog::new(
+                    log_path.clone(),
+                    log_max_bytes,
+                    log_max_files,
+                )
+                .with_context(|| format!("无法创建串口日志文件 {}", log_path.display()))?;
+                cmd.stdout(Stdio::piped());
+                let mut child = cmd
+                    .spawn()
+                    .with_context(|| format!("无法启动外部命令 {cmd:?}"))?;
+                let mut stdout = child
+                    .stdout
+                    .take()
+                    .context("无法捕获串口监视器标准输出")?;
+                let mut tee =
+                    monitor_log::MonitorTee::new(raw_log, std::io::stdout().lock(), log_timestamp);
+                let mut buf = [0u8; 4096];
+                let mut io_err = None;
+                loop {
+                    match stdout.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Err(err) = tee.write_chunk(&buf[..n]) {
+                                io_err = Some(err);
+                                break;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            io_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                let finish_res = tee.finish();
+                let status = child.wait().with_context(|| "等待串口监视器退出失败")?;
+                if let Some(err) = io_err {
+                    return Err(err).context("串口日志读写失败");
+                }
+                finish_res.context("串口日志落盘失败")?;
+                ensure!(status.success(), "命令退出非零 {cmd:?}: {status}");
+                Ok(())
+            } else {
+                execute(&mut cmd)
+            }
         }
         Action::Clean => {
             load_project_guided()?;
