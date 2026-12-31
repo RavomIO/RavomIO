@@ -109,6 +109,41 @@ mod embedded_hal_tests {
     }
 
     #[test]
+    fn catcat_284x240_full_frame_offset_and_init_sequence() {
+        let cfg = St7789Config::catcat_284x240();
+        assert_eq!(cfg.width, 284);
+        assert_eq!(cfg.height, 240);
+        assert_eq!(cfg.x_offset, 18);
+        assert_eq!(cfg.y_offset, 0);
+        assert_eq!(cfg.madctl, 0x60);
+        assert!(cfg.invert_colors);
+
+        let state = SharedPinState::default();
+        let spi = RecordingSpi {
+            pin: state.clone(),
+            cmds: Vec::new(),
+            data_bytes: Vec::new(),
+        };
+        let mut st = St7789::without_rst(spi, MockDcPin(state), cfg);
+        st.init(&mut NoopDelay).unwrap();
+
+        let (mut spi, dc, _) = st.into_parts();
+        for cmd in [0x11u8, 0x3A, 0x36, 0x21, 0x29] {
+            assert!(spi.cmds.contains(&cmd), "missing ST7789 init cmd 0x{cmd:02X}");
+        }
+        spi.cmds.clear();
+        spi.data_bytes.clear();
+
+        let mut st = St7789::without_rst(spi, dc, cfg);
+        let clipped = st.begin_window(IRect::new(-10, -10, 400, 400)).unwrap();
+        assert_eq!(clipped, IRect::new(0, 0, 284, 240));
+        let (spi, _, _) = st.into_parts();
+        assert_eq!(spi.cmds, vec![0x2A, 0x2B, 0x2C]);
+        // Full 284x240 with x_offset=18: XS=18 (0,18), XE=301 (1,45), YS=0 (0,0), YE=239 (0,239)
+        assert_eq!(spi.data_bytes, vec![0, 18, 1, 45, 0, 0, 0, 239]);
+    }
+
+    #[test]
     fn st7789_begin_window_and_write_pixels_stream_small_and_large_bursts() {
         let state = SharedPinState::default();
         let spi = RecordingSpi {
