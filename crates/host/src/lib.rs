@@ -853,3 +853,5 @@ pub mod event_sim;
 pub mod repaint_boundary;
 
 pub mod keyboard;
+
+pub mod pseudo_l10n;
