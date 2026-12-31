@@ -814,3 +814,5 @@ pub mod split_pane;
 pub mod diag_panel;
 
 pub mod session_theme;
+
+pub mod bgra_frame;
