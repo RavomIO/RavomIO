@@ -893,3 +893,5 @@ pub mod spi_bus;
 pub mod jitter;
 
 pub mod preview;
+
+pub mod soak;
