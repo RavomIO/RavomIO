@@ -256,3 +256,331 @@ impl Iterator for PageIter {
         })
     }
 }
+
+/// Per-frame damage split between logical image changes and back-buffer repair regions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameDamage<const N: usize> {
+    /// Monotonically increasing logical frame number (starts at `1`).
+    pub frame_id: u64,
+    /// Changes between the previous visible frame and this visible frame.
+    ///
+    /// Empty on a pure back-buffer repair frame so external texture consumers
+    /// can upload zero bytes.
+    pub logical: DamageList<N>,
+    /// Regions that the target back buffer must redraw to match this frame.
+    ///
+    /// Contains `logical` plus any prior frames' changes missed by the rotated
+    /// back buffer.
+    pub repair: DamageList<N>,
+    /// `true` on the first frame, after resize, or when buffer history is insufficient.
+    pub full_redraw: bool,
+}
+
+/// Action an external texture consumer should take to stay in sync with the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumerDamage<'a> {
+    /// Consumer already holds this `frame_id`.
+    UpToDate,
+    /// Consumer holds `frame_id - 1` and only needs these logical regions (may be empty).
+    Delta(&'a [IRect]),
+    /// Consumer missed one or more frames, has no prior frame, or the surface resized.
+    Resync(IRect),
+}
+
+/// Fixed-capacity tracker separating logical frame changes from back-buffer repair damage.
+///
+/// `N` is the max number of rectangles per `DamageList`.
+/// `H` is the number of historical logical frames retained for rotated buffers.
+#[derive(Debug, Clone)]
+pub struct BufferDamageTracker<const N: usize, const H: usize> {
+    width: i32,
+    height: i32,
+    frame_id: u64,
+    initialized: bool,
+    history: [DamageList<N>; H],
+    history_len: usize,
+    write_idx: usize,
+}
+
+impl<const N: usize, const H: usize> Default for BufferDamageTracker<N, H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize, const H: usize> BufferDamageTracker<N, H> {
+    /// Creates an uninitialized tracker with zero heap allocation.
+    pub const fn new() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            frame_id: 0,
+            initialized: false,
+            history: [const { DamageList::new() }; H],
+            history_len: 0,
+            write_idx: 0,
+        }
+    }
+
+    /// Returns the most recently committed frame number (`0` before the first frame).
+    #[inline]
+    pub const fn frame_id(&self) -> u64 {
+        self.frame_id
+    }
+
+    /// Returns the current surface bounds.
+    #[inline]
+    pub const fn bounds(&self) -> IRect {
+        IRect::new(0, 0, self.width, self.height)
+    }
+
+    /// Records the logical changes for the next frame and computes both `logical`
+    /// and back-buffer `repair` regions for a buffer with the given `buffer_age`.
+    ///
+    /// `buffer_age` follows the swapchain convention:
+    /// - `Some(1)`: buffer holds the immediately previous frame (no missed frames).
+    /// - `Some(2)`: double-buffer swap (missed the immediately previous frame).
+    /// - `Some(k)`: missed the last `k - 1` frames.
+    /// - `None`: buffer contents are unknown; triggers a full redraw.
+    pub fn next_frame(
+        &mut self,
+        width: i32,
+        height: i32,
+        logical_in: &DamageList<N>,
+        buffer_age: Option<usize>,
+    ) -> FrameDamage<N> {
+        let w = width.max(0);
+        let h = height.max(0);
+        let full = IRect::new(0, 0, w, h);
+        let resized = self.initialized && (w != self.width || h != self.height);
+
+        let full_redraw = match buffer_age {
+            None => true,
+            Some(age) => {
+                !self.initialized || resized || age == 0 || age.saturating_sub(1) > self.history_len
+            }
+        };
+
+        self.frame_id = self.frame_id.wrapping_add(1);
+        self.width = w;
+        self.height = h;
+        self.initialized = true;
+
+        let mut logical = DamageList::with_bounds(full);
+        let mut repair = DamageList::with_bounds(full);
+
+        if full_redraw {
+            logical.push(full);
+            repair.push(full);
+            self.history_len = 0;
+            self.write_idx = 0;
+            if H > 0 {
+                self.history[0] = logical.clone();
+                self.history_len = 1;
+                self.write_idx = 1 % H;
+            }
+        } else {
+            for &r in logical_in.as_slice() {
+                logical.push(r);
+                repair.push(r);
+            }
+            let missed = buffer_age.unwrap_or(1).saturating_sub(1);
+            for offset in 1..=missed {
+                let idx = (self.write_idx + H - (offset % H)) % H;
+                for &r in self.history[idx].as_slice() {
+                    repair.push(r);
+                }
+            }
+            if H > 0 {
+                self.history[self.write_idx] = logical.clone();
+                self.write_idx = (self.write_idx + 1) % H;
+                if self.history_len < H {
+                    self.history_len += 1;
+                }
+            }
+        }
+
+        FrameDamage {
+            frame_id: self.frame_id,
+            logical,
+            repair,
+            full_redraw,
+        }
+    }
+
+    /// Computes what an external texture consumer last updated at `consumer_frame_id`
+    /// must upload to match `current`.
+    pub fn consumer_update<'a>(
+        &self,
+        consumer_frame_id: Option<u64>,
+        current: &'a FrameDamage<N>,
+    ) -> ConsumerDamage<'a> {
+        let full = self.bounds();
+        if !self.initialized || current.full_redraw {
+            return ConsumerDamage::Resync(full);
+        }
+        match consumer_frame_id {
+            Some(id) if id == current.frame_id => ConsumerDamage::UpToDate,
+            Some(id) if id.saturating_add(1) == current.frame_id => {
+                ConsumerDamage::Delta(current.logical.as_slice())
+            }
+            _ => ConsumerDamage::Resync(full),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill_rect(buf: &mut [u8], w: usize, h: usize, r: IRect, val: u8) {
+        let x0 = r.x0.clamp(0, w as i32) as usize;
+        let y0 = r.y0.clamp(0, h as i32) as usize;
+        let x1 = r.x1.clamp(0, w as i32) as usize;
+        let y1 = r.y1.clamp(0, h as i32) as usize;
+        for y in y0..y1 {
+            let row = y * w;
+            buf[row + x0..row + x1].fill(val);
+        }
+    }
+
+    fn blit_rect(dst: &mut [u8], src: &[u8], w: usize, h: usize, r: IRect) -> usize {
+        let x0 = r.x0.clamp(0, w as i32) as usize;
+        let y0 = r.y0.clamp(0, h as i32) as usize;
+        let x1 = r.x1.clamp(0, w as i32) as usize;
+        let y1 = r.y1.clamp(0, h as i32) as usize;
+        let mut bytes = 0;
+        for y in y0..y1 {
+            let row = y * w;
+            dst[row + x0..row + x1].copy_from_slice(&src[row + x0..row + x1]);
+            bytes += x1 - x0;
+        }
+        bytes
+    }
+
+    #[test]
+    fn double_buffer_repair_and_mirror_consumer_sync() {
+        let (mut w, mut h) = (16usize, 12usize);
+        let mut tracker: BufferDamageTracker<8, 4> = BufferDamageTracker::new();
+
+        let mut buffers = [vec![0u8; w * h], vec![0u8; w * h]];
+        let mut mirror = vec![0u8; w * h];
+        let mut mirror_frame: Option<u64> = None;
+        let mut full_scene = vec![0u8; w * h];
+        let mut front = 0usize;
+
+        // Frame 1: first frame (full redraw, unknown age)
+        fill_rect(&mut full_scene, w, h, IRect::new(0, 0, w as i32, h as i32), 1);
+        let d1 = tracker.next_frame(w as i32, h as i32, &DamageList::new(), None);
+        assert!(d1.full_redraw);
+        for &r in d1.repair.as_slice() {
+            blit_rect(&mut buffers[front], &full_scene, w, h, r);
+        }
+        assert_eq!(buffers[front], full_scene);
+        match tracker.consumer_update(mirror_frame, &d1) {
+            ConsumerDamage::Resync(r) => {
+                blit_rect(&mut mirror, &buffers[front], w, h, r);
+            }
+            other => panic!("expected Resync on first frame, got {other:?}"),
+        }
+        mirror_frame = Some(d1.frame_id);
+        assert_eq!(mirror, full_scene);
+        front ^= 1;
+
+        // Frame 2: small logical change; second buffer is still uninitialized/stale (age=None)
+        let mut logical = DamageList::<8>::new();
+        let patch_a = IRect::new(2, 2, 4, 3);
+        logical.push(patch_a);
+        fill_rect(&mut full_scene, w, h, patch_a, 2);
+        let d2 = tracker.next_frame(w as i32, h as i32, &logical, None);
+        assert!(d2.full_redraw);
+        for &r in d2.repair.as_slice() {
+            blit_rect(&mut buffers[front], &full_scene, w, h, r);
+        }
+        assert_eq!(buffers[front], full_scene);
+        match tracker.consumer_update(mirror_frame, &d2) {
+            ConsumerDamage::Resync(r) => {
+                blit_rect(&mut mirror, &buffers[front], w, h, r);
+            }
+            other => panic!("expected Resync when full_redraw, got {other:?}"),
+        }
+        mirror_frame = Some(d2.frame_id);
+        assert_eq!(mirror, full_scene);
+        front ^= 1;
+
+        // Frame 3: pure repair frame! Scene does NOT change, logical is empty,
+        // but buffers[front] missed patch_a from frame 2 (age = 2).
+        let empty = DamageList::<8>::new();
+        let d3 = tracker.next_frame(w as i32, h as i32, &empty, Some(2));
+        assert!(!d3.full_redraw);
+        assert!(d3.logical.is_empty());
+        assert!(!d3.repair.is_empty());
+        for &r in d3.repair.as_slice() {
+            blit_rect(&mut buffers[front], &full_scene, w, h, r);
+        }
+        assert_eq!(buffers[front], full_scene);
+        let mut uploaded = 0usize;
+        match tracker.consumer_update(mirror_frame, &d3) {
+            ConsumerDamage::Delta(rects) => {
+                for &r in rects {
+                    uploaded += blit_rect(&mut mirror, &buffers[front], w, h, r);
+                }
+            }
+            other => panic!("expected Delta([]) on pure repair frame, got {other:?}"),
+        }
+        assert_eq!(uploaded, 0, "pure repair frame must upload 0 bytes");
+        mirror_frame = Some(d3.frame_id);
+        assert_eq!(mirror, full_scene);
+        front ^= 1;
+
+        // Frame 4: consumer misses a frame; frame 5 forces Resync.
+        let patch_b = IRect::new(8, 4, 3, 4);
+        let mut logical4 = DamageList::<8>::new();
+        logical4.push(patch_b);
+        fill_rect(&mut full_scene, w, h, patch_b, 4);
+        let d4 = tracker.next_frame(w as i32, h as i32, &logical4, Some(2));
+        for &r in d4.repair.as_slice() {
+            blit_rect(&mut buffers[front], &full_scene, w, h, r);
+        }
+        assert_eq!(buffers[front], full_scene);
+        // Intentionally skip updating mirror_frame on frame 4!
+        front ^= 1;
+
+        let d5 = tracker.next_frame(w as i32, h as i32, &empty, Some(2));
+        assert!(!d5.full_redraw);
+        assert!(d5.logical.is_empty());
+        for &r in d5.repair.as_slice() {
+            blit_rect(&mut buffers[front], &full_scene, w, h, r);
+        }
+        assert_eq!(buffers[front], full_scene);
+        match tracker.consumer_update(mirror_frame, &d5) {
+            ConsumerDamage::Resync(r) => {
+                blit_rect(&mut mirror, &buffers[front], w, h, r);
+            }
+            other => panic!("expected Resync after missed frame, got {other:?}"),
+        }
+        mirror_frame = Some(d5.frame_id);
+        assert_eq!(mirror, full_scene);
+        front ^= 1;
+
+        // Frame 6: resize triggers full redraw and Resync.
+        w = 20;
+        h = 14;
+        buffers = [vec![0u8; w * h], vec![0u8; w * h]];
+        mirror = vec![0u8; w * h];
+        full_scene = vec![9u8; w * h];
+        let d6 = tracker.next_frame(w as i32, h as i32, &empty, Some(2));
+        assert!(d6.full_redraw);
+        for &r in d6.repair.as_slice() {
+            blit_rect(&mut buffers[front], &full_scene, w, h, r);
+        }
+        assert_eq!(buffers[front], full_scene);
+        match tracker.consumer_update(mirror_frame, &d6) {
+            ConsumerDamage::Resync(r) => {
+                blit_rect(&mut mirror, &buffers[front], w, h, r);
+            }
+            other => panic!("expected Resync on resize, got {other:?}"),
+        }
+        assert_eq!(mirror, full_scene);
+    }
+}
