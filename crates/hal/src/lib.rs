@@ -1944,3 +1944,5 @@ pub mod pm_lock_audit;
 pub mod wake;
 
 pub mod heap_probe;
+
+pub mod boot;
