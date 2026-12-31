@@ -19,6 +19,7 @@
 
 #![no_std]
 
+pub mod rgb_vsync;
 pub mod runtime;
 
 use core::convert::Infallible;
