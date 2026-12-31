@@ -65,8 +65,9 @@ pub use motion::{
 };
 pub use page_handle::{PageHandle, PageReceiptError, PageRef, PageRequest, PageTable};
 pub use pal::{
-    AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
-    InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
+    AgentContext, AgentState, Clock, CursorBlinkPolicy, DoubleClickDetector, EmbeddedPal,
+    FrameInput, GestureDirection, GestureKind, InputSource, InputTracker, InteractionTiming,
+    MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
 };
 pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
 pub use quality::{
