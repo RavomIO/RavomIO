@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "command": "build",
+  "status": "ok",
+  "target": "riscv32imc-unknown-none-elf",
+  "profile": "dev",
+  "catcat": false
+}

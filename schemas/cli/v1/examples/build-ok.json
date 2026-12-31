@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "command": "build",
+  "status": "ok",
+  "board": "esp32-c3-devkitm-1",
+  "target": "riscv32imc-unknown-none-elf",
+  "profile": "dev",
+  "catcat": false,
+  "artifact": "target/riscv32imc-unknown-none-elf/debug/app"
+}

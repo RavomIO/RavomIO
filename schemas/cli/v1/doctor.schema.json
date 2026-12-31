@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ravomio.dev/schemas/cli/v1/doctor.schema.json",
+  "title": "RavomIO CLI doctor --json report (v1)",
+  "description": "Machine-readable output of `mio doctor --json`. Unknown extra fields are permitted so older consumers can skip additive fields.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "command",
+    "status",
+    "healthy",
+    "checks",
+    "remedies"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Report schema version."
+    },
+    "command": {
+      "type": "string",
+      "const": "doctor",
+      "description": "CLI subcommand that produced this report."
+    },
+    "status": {
+      "type": "string",
+      "enum": ["ok", "error"],
+      "description": "Overall report status."
+    },
+    "healthy": {
+      "type": "boolean",
+      "description": "Whether all required host toolchain and target checks passed."
+    },
+    "checks": {
+      "type": "array",
+      "description": "Individual environment checks.",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["name", "kind", "ok", "detail"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Check identifier or tool name."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Category of the check (e.g. tool, target)."
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "Whether this check passed."
+          },
+          "detail": {
+            "type": "string",
+            "description": "Human-readable check result or version detail."
+          },
+          "remedy": {
+            "type": "string",
+            "description": "Optional remediation hint when ok is false."
+          }
+        }
+      }
+    },
+    "remedies": {
+      "type": "array",
+      "description": "Aggregated remediation suggestions for failed checks.",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

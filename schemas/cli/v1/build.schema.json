@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ravomio.dev/schemas/cli/v1/build.schema.json",
+  "title": "RavomIO CLI build --json report (v1)",
+  "description": "Machine-readable output of `mio build --json`. Unknown extra fields are permitted so older consumers can skip additive fields.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "command",
+    "status",
+    "target",
+    "profile",
+    "catcat"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Report schema version."
+    },
+    "command": {
+      "type": "string",
+      "const": "build",
+      "description": "CLI subcommand that produced this report."
+    },
+    "status": {
+      "type": "string",
+      "enum": ["ok", "error"],
+      "description": "Overall build status."
+    },
+    "board": {
+      "type": "string",
+      "description": "Optional board name resolved from project configuration."
+    },
+    "target": {
+      "type": "string",
+      "description": "Rust target triple used for the build."
+    },
+    "profile": {
+      "type": "string",
+      "description": "Cargo build profile (e.g. dev, release)."
+    },
+    "catcat": {
+      "type": "boolean",
+      "description": "Whether the catcat feature/mode was enabled."
+    },
+    "artifact": {
+      "type": "string",
+      "description": "Optional path to the built firmware artifact on success."
+    },
+    "stage": {
+      "type": "string",
+      "description": "Optional failing stage name on error."
+    },
+    "error": {
+      "type": "string",
+      "description": "Optional error message when status is error."
+    }
+  }
+}
