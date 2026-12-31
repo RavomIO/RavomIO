@@ -438,6 +438,232 @@ impl FramePacer {
     }
 }
 
+/// Timeout configuration for [`UiWatchdog`] in caller-chosen monotonic ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct WatchdogConfig {
+    /// Maximum allowed ticks with pending input before [`WatchdogTimeoutReason::InputStalled`].
+    pub input_timeout_ticks: u64,
+    /// Maximum allowed ticks with pending render work before [`WatchdogTimeoutReason::RenderStalled`].
+    pub render_timeout_ticks: u64,
+    /// Maximum allowed ticks with pending display flush/DMA before [`WatchdogTimeoutReason::DisplayStalled`].
+    pub display_timeout_ticks: u64,
+    /// Maximum allowed ticks for an explicitly declared slow / long-exposure refresh.
+    pub slow_refresh_timeout_ticks: u64,
+}
+
+/// Reason why [`UiWatchdog`] refused to feed the watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum WatchdogTimeoutReason {
+    /// Pending input was not consumed within `input_timeout_ticks`.
+    InputStalled,
+    /// Pending render work did not advance within `render_timeout_ticks`.
+    RenderStalled,
+    /// Pending display flush or DMA transfer did not complete within `display_timeout_ticks`.
+    DisplayStalled,
+    /// An explicitly declared slow refresh exceeded `slow_refresh_timeout_ticks`.
+    SlowRefreshExceeded,
+}
+
+/// Snapshot of the last recorded progress timestamps and counters for each UI stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct WatchdogProgress {
+    /// Tick of the most recent input consumption.
+    pub last_input_tick: u64,
+    /// Tick of the most recent render advancement.
+    pub last_render_tick: u64,
+    /// Tick of the most recent display completion.
+    pub last_display_tick: u64,
+    /// Total input consumption events recorded.
+    pub input_count: u64,
+    /// Total render advancement events recorded.
+    pub render_count: u64,
+    /// Total display completion events recorded.
+    pub display_count: u64,
+}
+
+/// Diagnostic payload returned when [`UiWatchdog::evaluate`] detects a stall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct WatchdogFault {
+    /// Which stage stalled.
+    pub reason: WatchdogTimeoutReason,
+    /// Ticks elapsed since the stalled stage's baseline timestamp.
+    pub elapsed_ticks: u64,
+    /// Last recorded progress across all three stages.
+    pub last_progress: WatchdogProgress,
+}
+
+/// Evaluation result returned by [`UiWatchdog::evaluate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum WatchdogVerdict {
+    /// No pending input, render, or display work (normal standby). Safe to feed.
+    Idle,
+    /// Pending work is progressing within its timeout budget. Safe to feed.
+    Healthy,
+    /// An explicitly declared slow / long-exposure refresh is within its extended budget. Safe to feed.
+    SlowRefresh,
+    /// At least one stage exceeded its timeout budget. Do not feed the watchdog.
+    Timeout(WatchdogFault),
+}
+
+/// Opt-in, `#![no_std]`, zero-heap progress-based watchdog monitor for UI workloads.
+///
+/// Tracks input consumption, render advancement, and display completion independently so that:
+/// - Normal idle standby is never treated as a hang.
+/// - Legitimate slow / long-exposure refreshes use an explicit extended budget.
+/// - Continuous input cannot mask a stalled render or display DMA transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiWatchdog {
+    config: WatchdogConfig,
+    progress: WatchdogProgress,
+    input_pending: bool,
+    render_pending: bool,
+    display_pending: bool,
+    slow_refresh_since: Option<u64>,
+}
+
+impl UiWatchdog {
+    /// Creates a new watchdog monitor initialized with baseline timestamp `now`.
+    #[inline]
+    pub const fn new(config: WatchdogConfig, now: u64) -> Self {
+        Self {
+            config,
+            progress: WatchdogProgress {
+                last_input_tick: now,
+                last_render_tick: now,
+                last_display_tick: now,
+                input_count: 0,
+                render_count: 0,
+                display_count: 0,
+            },
+            input_pending: false,
+            render_pending: false,
+            display_pending: false,
+            slow_refresh_since: None,
+        }
+    }
+
+    /// Returns a copy of the latest progress snapshot.
+    #[inline]
+    pub const fn progress(&self) -> WatchdogProgress {
+        self.progress
+    }
+
+    /// Marks whether input work is currently waiting to be consumed.
+    #[inline]
+    pub fn set_input_pending(&mut self, pending: bool) {
+        self.input_pending = pending;
+    }
+
+    /// Marks whether render work is currently waiting to advance.
+    #[inline]
+    pub fn set_render_pending(&mut self, pending: bool) {
+        self.render_pending = pending;
+    }
+
+    /// Marks whether a display flush or DMA transfer is currently in flight.
+    #[inline]
+    pub fn set_display_pending(&mut self, pending: bool) {
+        self.display_pending = pending;
+    }
+
+    /// Declares the start of a legitimate slow / long-exposure refresh at `now`.
+    #[inline]
+    pub fn begin_slow_refresh(&mut self, now: u64) {
+        self.slow_refresh_since = Some(now);
+        self.display_pending = true;
+    }
+
+    /// Records input consumption at `now` and clears `input_pending`.
+    #[inline]
+    pub fn record_input(&mut self, now: u64) {
+        self.progress.last_input_tick = now;
+        self.progress.input_count = self.progress.input_count.saturating_add(1);
+        self.input_pending = false;
+    }
+
+    /// Records render advancement at `now` and clears `render_pending`.
+    #[inline]
+    pub fn record_render(&mut self, now: u64) {
+        self.progress.last_render_tick = now;
+        self.progress.render_count = self.progress.render_count.saturating_add(1);
+        self.render_pending = false;
+    }
+
+    /// Records display completion at `now` and clears both `display_pending` and any slow refresh.
+    #[inline]
+    pub fn record_display_done(&mut self, now: u64) {
+        self.progress.last_display_tick = now;
+        self.progress.display_count = self.progress.display_count.saturating_add(1);
+        self.display_pending = false;
+        self.slow_refresh_since = None;
+    }
+
+    /// Evaluates current progress against configured timeouts at monotonic tick `now`.
+    pub fn evaluate(&self, now: u64) -> WatchdogVerdict {
+        if let Some(since) = self.slow_refresh_since {
+            let elapsed = now.saturating_sub(since);
+            if elapsed >= self.config.slow_refresh_timeout_ticks {
+                return WatchdogVerdict::Timeout(WatchdogFault {
+                    reason: WatchdogTimeoutReason::SlowRefreshExceeded,
+                    elapsed_ticks: elapsed,
+                    last_progress: self.progress,
+                });
+            }
+            return WatchdogVerdict::SlowRefresh;
+        }
+
+        if !self.input_pending && !self.render_pending && !self.display_pending {
+            return WatchdogVerdict::Idle;
+        }
+
+        if self.display_pending {
+            let elapsed = now.saturating_sub(self.progress.last_display_tick);
+            if elapsed >= self.config.display_timeout_ticks {
+                return WatchdogVerdict::Timeout(WatchdogFault {
+                    reason: WatchdogTimeoutReason::DisplayStalled,
+                    elapsed_ticks: elapsed,
+                    last_progress: self.progress,
+                });
+            }
+        }
+
+        if self.render_pending {
+            let elapsed = now.saturating_sub(self.progress.last_render_tick);
+            if elapsed >= self.config.render_timeout_ticks {
+                return WatchdogVerdict::Timeout(WatchdogFault {
+                    reason: WatchdogTimeoutReason::RenderStalled,
+                    elapsed_ticks: elapsed,
+                    last_progress: self.progress,
+                });
+            }
+        }
+
+        if self.input_pending {
+            let elapsed = now.saturating_sub(self.progress.last_input_tick);
+            if elapsed >= self.config.input_timeout_ticks {
+                return WatchdogVerdict::Timeout(WatchdogFault {
+                    reason: WatchdogTimeoutReason::InputStalled,
+                    elapsed_ticks: elapsed,
+                    last_progress: self.progress,
+                });
+            }
+        }
+
+        WatchdogVerdict::Healthy
+    }
+
+    /// Returns `true` only when it is safe to feed the hardware or simulated watchdog at `now`.
+    #[inline]
+    pub fn should_feed(&self, now: u64) -> bool {
+        !matches!(self.evaluate(now), WatchdogVerdict::Timeout(_))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,5 +986,120 @@ mod tests {
             pacer.schedule(false, persist.remaining_ticks(1_570_000)),
             (FrameMode::Idle, 20_000)
         );
+    }
+
+    #[test]
+    fn watchdog_idle_standby_feeds_without_false_positive() {
+        let cfg = WatchdogConfig {
+            input_timeout_ticks: 100,
+            render_timeout_ticks: 100,
+            display_timeout_ticks: 200,
+            slow_refresh_timeout_ticks: 1_000,
+        };
+        let wdt = UiWatchdog::new(cfg, 0);
+        // Long idle standby with no pending work must remain Idle and feedable.
+        assert_eq!(wdt.evaluate(50_000), WatchdogVerdict::Idle);
+        assert!(wdt.should_feed(50_000));
+    }
+
+    #[test]
+    fn watchdog_detects_dma_display_stall_and_records_last_progress() {
+        let cfg = WatchdogConfig {
+            input_timeout_ticks: 100,
+            render_timeout_ticks: 100,
+            display_timeout_ticks: 200,
+            slow_refresh_timeout_ticks: 1_000,
+        };
+        let mut wdt = UiWatchdog::new(cfg, 0);
+        wdt.record_input(10);
+        wdt.record_render(20);
+        wdt.set_display_pending(true);
+        assert_eq!(wdt.evaluate(199), WatchdogVerdict::Healthy);
+        assert!(wdt.should_feed(199));
+
+        // Display completion never arrives; at t=200 (200 ticks since last display_done=0) it stalls.
+        let verdict = wdt.evaluate(200);
+        assert_eq!(
+            verdict,
+            WatchdogVerdict::Timeout(WatchdogFault {
+                reason: WatchdogTimeoutReason::DisplayStalled,
+                elapsed_ticks: 200,
+                last_progress: WatchdogProgress {
+                    last_input_tick: 10,
+                    last_render_tick: 20,
+                    last_display_tick: 0,
+                    input_count: 1,
+                    render_count: 1,
+                    display_count: 0,
+                },
+            })
+        );
+        assert!(!wdt.should_feed(200));
+    }
+
+    #[test]
+    fn watchdog_allows_legitimate_slow_refresh_until_budget_expires() {
+        let cfg = WatchdogConfig {
+            input_timeout_ticks: 100,
+            render_timeout_ticks: 100,
+            display_timeout_ticks: 200,
+            slow_refresh_timeout_ticks: 1_000,
+        };
+        let mut wdt = UiWatchdog::new(cfg, 0);
+        wdt.begin_slow_refresh(50);
+
+        // Exceeds normal display timeout (200), but within slow refresh budget (1_000).
+        assert_eq!(wdt.evaluate(500), WatchdogVerdict::SlowRefresh);
+        assert!(wdt.should_feed(500));
+
+        // Exceeds slow refresh budget at t=1_050.
+        match wdt.evaluate(1_050) {
+            WatchdogVerdict::Timeout(fault) => {
+                assert_eq!(fault.reason, WatchdogTimeoutReason::SlowRefreshExceeded);
+                assert_eq!(fault.elapsed_ticks, 1_000);
+            }
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert!(!wdt.should_feed(1_050));
+
+        // Completing display clears slow refresh.
+        wdt.record_display_done(1_060);
+        assert_eq!(wdt.evaluate(1_060), WatchdogVerdict::Idle);
+        assert!(wdt.should_feed(1_060));
+    }
+
+    #[test]
+    fn watchdog_does_not_let_continuous_input_mask_display_stall() {
+        let cfg = WatchdogConfig {
+            input_timeout_ticks: 100,
+            render_timeout_ticks: 100,
+            display_timeout_ticks: 200,
+            slow_refresh_timeout_ticks: 1_000,
+        };
+        let mut wdt = UiWatchdog::new(cfg, 0);
+        wdt.set_display_pending(true);
+
+        // Keep feeding input every 50 ticks without any display completion.
+        for t in (50..=250).step_by(50) {
+            wdt.record_input(t);
+        }
+
+        // Even though input is fresh (t=250), display has been stuck for 250 ticks (> 200).
+        assert_eq!(
+            wdt.evaluate(250),
+            WatchdogVerdict::Timeout(WatchdogFault {
+                reason: WatchdogTimeoutReason::DisplayStalled,
+                elapsed_ticks: 250,
+                last_progress: WatchdogProgress {
+                    last_input_tick: 250,
+                    last_render_tick: 0,
+                    last_display_tick: 0,
+                    input_count: 5,
+                    render_count: 0,
+                    display_count: 0,
+                },
+            })
+        );
+        assert!(!wdt.should_feed(250));
     }
 }
