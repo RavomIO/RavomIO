@@ -450,3 +450,5 @@ pub mod asset_uid;
 pub mod compact_event;
 
 pub mod fat_image;
+
+pub mod ram_budget;
