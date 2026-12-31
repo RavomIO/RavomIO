@@ -289,3 +289,9 @@ pub mod post_layout;
 pub use post_layout::{
     LogicalFramePhase, PostLayoutControl, PostLayoutFlushSummary, PostLayoutId, PostLayoutQueue,
 };
+
+pub mod trace;
+pub use trace::{
+    FrameTiming, FrameTraceBuffer, LatencySummary, TraceEvent, TraceStage,
+    compute_latency_summary, summarize_frame,
+};
