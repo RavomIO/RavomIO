@@ -195,6 +195,7 @@ struct BuildReport {
     target: &'static str,
     profile: &'static str,
     catcat: bool,
+    variant: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     artifact: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,6 +230,7 @@ fn execute(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
 enum BuildError {
     CargoLaunch(String),
     CargoFailed(String),
@@ -262,18 +264,77 @@ impl BuildError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BuildSpec {
+    target: &'static str,
+    release: bool,
+    catcat: bool,
+}
+
+impl BuildSpec {
+    fn new(release: bool, catcat: bool) -> Self {
+        Self {
+            target: TARGET,
+            release,
+            catcat,
+        }
+    }
+
+    fn variant_id(self) -> String {
+        let feature = if self.catcat { "catcat" } else { "default" };
+        let profile = if self.release { "release" } else { "dev" };
+        format!("{feature}-{profile}")
+    }
+
+    fn isolated_target_dir(self, base: &Path) -> PathBuf {
+        base.join("mio").join(self.variant_id())
+    }
+}
+
+fn base_target_dir() -> PathBuf {
+    env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target"))
+}
+
+fn resolve_firmware_artifact(
+    stdout: &[u8],
+    spec: BuildSpec,
+) -> std::result::Result<PathBuf, BuildError> {
+    let mut images = Vec::new();
+    for msg in Message::parse_stream(stdout) {
+        let parsed = msg.map_err(|e| BuildError::StreamParse(e.to_string()))?;
+        if let Message::CompilerArtifact(a) = parsed
+            && a.target.is_bin()
+            && a.features.iter().any(|f| f == "catcat") == spec.catcat
+            && let Some(path) = a.executable
+        {
+            images.push(path.into_std_path_buf());
+        }
+    }
+    if images.len() != 1 {
+        return Err(BuildError::ArtifactCount(images.len()));
+    }
+    Ok(images.remove(0))
+}
+
 fn build_firmware(release: bool, catcat: bool, inherit_stderr: bool) -> std::result::Result<PathBuf, BuildError> {
+    let spec = BuildSpec::new(release, catcat);
+    let target_dir = spec.isolated_target_dir(&base_target_dir());
     let mut cargo = Command::new("cargo");
-    cargo.args([
-        "build",
-        "--target",
-        TARGET,
-        "--message-format=json-render-diagnostics",
-    ]);
-    if catcat {
+    cargo
+        .args([
+            "build",
+            "--target",
+            spec.target,
+            "--message-format=json-render-diagnostics",
+            "--target-dir",
+        ])
+        .arg(&target_dir);
+    if spec.catcat {
         cargo.args(["--features", "catcat"]);
     }
-    if release {
+    if spec.release {
         cargo.arg("--release");
     }
     if inherit_stderr {
@@ -294,20 +355,7 @@ fn build_firmware(release: bool, catcat: bool, inherit_stderr: bool) -> std::res
             .to_owned();
         return Err(BuildError::CargoFailed(stderr_tail));
     }
-    let mut images = Vec::new();
-    for msg in Message::parse_stream(output.stdout.as_slice()) {
-        let parsed = msg.map_err(|e| BuildError::StreamParse(e.to_string()))?;
-        if let Message::CompilerArtifact(a) = parsed
-            && a.target.is_bin()
-            && let Some(path) = a.executable
-        {
-            images.push(path.into_std_path_buf());
-        }
-    }
-    if images.len() != 1 {
-        return Err(BuildError::ArtifactCount(images.len()));
-    }
-    Ok(images.remove(0))
+    resolve_firmware_artifact(output.stdout.as_slice(), spec)
 }
 
 fn device(action: &str, port: Option<String>) -> Command {
@@ -605,7 +653,9 @@ fn run_doctor(json: bool) -> Result<()> {
 }
 
 fn run_build(release: bool, catcat: bool, json: bool) -> Result<()> {
+    let spec = BuildSpec::new(release, catcat);
     let profile = if release { "release" } else { "dev" };
+    let variant = spec.variant_id();
     if json {
         let project = match Project::load() {
             Ok(p) => p,
@@ -618,6 +668,7 @@ fn run_build(release: bool, catcat: bool, json: bool) -> Result<()> {
                     target: TARGET,
                     profile,
                     catcat,
+                    variant,
                     artifact: None,
                     stage: Some("config"),
                     error: Some(format!("{err:#}")),
@@ -636,6 +687,7 @@ fn run_build(release: bool, catcat: bool, json: bool) -> Result<()> {
                     target: TARGET,
                     profile,
                     catcat,
+                    variant,
                     artifact: Some(image.display().to_string()),
                     stage: None,
                     error: None,
@@ -652,6 +704,7 @@ fn run_build(release: bool, catcat: bool, json: bool) -> Result<()> {
                     target: TARGET,
                     profile,
                     catcat,
+                    variant,
                     artifact: None,
                     stage: Some(err.stage()),
                     error: Some(err.message()),
@@ -821,8 +874,18 @@ fn run_preview_or_sim(sim_speed: Option<u32>) -> Result<()> {
     ensure!(host.status.success(), "rustc --print host-tuple 执行失败");
     let host_triple = std::str::from_utf8(&host.stdout)?.trim();
 
+    let preview_target_dir = base_target_dir().join("mio").join("preview-host");
     let mut cargo = Command::new("cargo");
-    cargo.args(["run", "--manifest-path", manifest, "--target", host_triple]);
+    cargo
+        .args([
+            "run",
+            "--manifest-path",
+            manifest,
+            "--target",
+            host_triple,
+            "--target-dir",
+        ])
+        .arg(&preview_target_dir);
     if let Some(speed) = sim_speed {
         cargo.args(["--", "--sim"]).arg(speed.to_string());
     }
@@ -922,5 +985,84 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn artifact_line(exe: &str, features: &[&str]) -> String {
+        let feats: Vec<String> = features.iter().map(|f| format!("\"{f}\"")).collect();
+        format!(
+            r#"{{"reason":"compiler-artifact","package_id":"demo 0.1.0 (path+file:///tmp/demo)","manifest_path":"/tmp/demo/Cargo.toml","target":{{"kind":["bin"],"crate_types":["bin"],"name":"demo","src_path":"/tmp/demo/src/main.rs","edition":"2024","doc":false,"doctest":false,"test":false}},"profile":{{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":false}},"features":[{}],"filenames":["{exe}"],"executable":"{exe}","fresh":false}}"#,
+            feats.join(",")
+        )
+    }
+
+    #[test]
+    fn variant_id_and_target_dir_are_distinct() {
+        let base = Path::new("/tmp/target");
+        let default_dev = BuildSpec::new(false, false);
+        let default_rel = BuildSpec::new(true, false);
+        let catcat_dev = BuildSpec::new(false, true);
+        let catcat_rel = BuildSpec::new(true, true);
+
+        let ids = [
+            default_dev.variant_id(),
+            default_rel.variant_id(),
+            catcat_dev.variant_id(),
+            catcat_rel.variant_id(),
+        ];
+        assert_eq!(ids, ["default-dev", "default-release", "catcat-dev", "catcat-release"]);
+
+        let dirs = [
+            default_dev.isolated_target_dir(base),
+            default_rel.isolated_target_dir(base),
+            catcat_dev.isolated_target_dir(base),
+            catcat_rel.isolated_target_dir(base),
+        ];
+        for i in 0..dirs.len() {
+            for j in (i + 1)..dirs.len() {
+                assert_ne!(dirs[i], dirs[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_firmware_artifact_filters_by_catcat_feature() {
+        let default_exe = "/tmp/target/mio/default-dev/riscv32imc-unknown-none-elf/debug/demo";
+        let catcat_exe = "/tmp/target/mio/catcat-dev/riscv32imc-unknown-none-elf/debug/demo";
+        let stream = format!(
+            "{}\n{}\n",
+            artifact_line(default_exe, &[]),
+            artifact_line(catcat_exe, &["catcat"])
+        );
+
+        let got_default =
+            resolve_firmware_artifact(stream.as_bytes(), BuildSpec::new(false, false)).unwrap();
+        assert_eq!(got_default, PathBuf::from(default_exe));
+
+        let got_catcat =
+            resolve_firmware_artifact(stream.as_bytes(), BuildSpec::new(false, true)).unwrap();
+        assert_eq!(got_catcat, PathBuf::from(catcat_exe));
+    }
+
+    #[test]
+    fn resolve_firmware_artifact_rejects_missing_or_ambiguous_artifacts() {
+        let only_default = format!(
+            "{}\n",
+            artifact_line("/tmp/target/mio/default-dev/debug/demo", &[])
+        );
+        let err = resolve_firmware_artifact(only_default.as_bytes(), BuildSpec::new(false, true));
+        assert!(matches!(err, Err(BuildError::ArtifactCount(0))));
+
+        let two_catcat = format!(
+            "{}\n{}\n",
+            artifact_line("/tmp/a/demo", &["catcat"]),
+            artifact_line("/tmp/b/demo", &["catcat"])
+        );
+        let err = resolve_firmware_artifact(two_catcat.as_bytes(), BuildSpec::new(false, true));
+        assert!(matches!(err, Err(BuildError::ArtifactCount(2))));
     }
 }
