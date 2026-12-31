@@ -21,6 +21,7 @@ pub mod pal;
 pub mod pixel;
 pub mod quality;
 pub mod render;
+pub mod subscription;
 pub mod surface;
 pub mod text;
 pub mod tier;
@@ -75,6 +76,9 @@ pub use quality::{
     QualityController, QualityEffects, QualityLevel, QualityPolicy, QualityStats,
 };
 pub use render::{DisplaySink, FrameStats, MonoPageSink, render_mono_pages, render_strips};
+pub use subscription::{
+    MAX_SUBSCRIPTIONS, SubscriptionBackend, SubscriptionDiff, SubscriptionKey, SubscriptionTable,
+};
 pub use surface::{Canvas, ClippedCanvas, MonoPageBuffer, StripBuffer};
 pub use text::FixedText;
 pub use tier::{
