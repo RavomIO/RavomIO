@@ -824,3 +824,5 @@ pub mod input_batch;
 pub mod present_eval;
 
 pub mod lifecycle;
+
+pub mod strip_buffer_sim;
