@@ -232,6 +232,152 @@ mod embedded_hal_tests {
         assert_eq!(spi_rec.data_bytes, vec![0xF0]);
     }
 
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct OledI2cMetrics {
+        tx_count: usize,
+        cmd_tx_count: usize,
+        data_tx_count: usize,
+        payload_bytes: usize,
+        overhead_bytes: usize,
+        max_tx_len: usize,
+        last_page: Option<u8>,
+        last_hw_col: Option<u8>,
+    }
+
+    fn decode_oled_i2c_stream(
+        packets: &[(u8, Vec<u8>)],
+        expected_addr: u8,
+        pages: usize,
+        gram_cols: usize,
+    ) -> (Vec<Vec<u8>>, OledI2cMetrics) {
+        let mut gram = vec![vec![0u8; gram_cols]; pages];
+        let mut cur_page: Option<usize> = None;
+        let mut cur_col: usize = 0;
+        let mut metrics = OledI2cMetrics::default();
+
+        for (addr, pkt) in packets {
+            assert_eq!(*addr, expected_addr, "unexpected I2C address");
+            assert!(!pkt.is_empty(), "empty I2C packet");
+            metrics.tx_count += 1;
+            metrics.max_tx_len = metrics.max_tx_len.max(pkt.len());
+            match pkt[0] {
+                0x00 => {
+                    metrics.cmd_tx_count += 1;
+                    metrics.overhead_bytes += pkt.len();
+                    if pkt.len() == 4
+                        && (pkt[1] & 0xF0) == 0xB0
+                        && (pkt[2] & 0xF0) == 0x00
+                        && (pkt[3] & 0xF0) == 0x10
+                    {
+                        let page = (pkt[1] & 0x0F) as usize;
+                        let col = ((pkt[3] & 0x0F) << 4) | (pkt[2] & 0x0F);
+                        cur_page = Some(page);
+                        cur_col = col as usize;
+                        metrics.last_page = Some(page as u8);
+                        metrics.last_hw_col = Some(col);
+                    }
+                }
+                0x40 => {
+                    let page = cur_page.expect("data packet before page/column address");
+                    let data = &pkt[1..];
+                    metrics.data_tx_count += 1;
+                    metrics.payload_bytes += data.len();
+                    metrics.overhead_bytes += 1; // 0x40 control byte
+                    for &b in data {
+                        gram[page][cur_col] = b;
+                        cur_col += 1;
+                    }
+                }
+                other => panic!("unexpected OLED I2C control byte: {other:#04x}"),
+            }
+        }
+
+        (gram, metrics)
+    }
+
+    #[test]
+    fn oled_i2c_packet_budget_and_page_addressing_across_configs_and_edges() {
+        let configs = [
+            (OledConfig::ssd1306_128x32(), 4usize, 128usize),
+            (OledConfig::ssd1306_128x64(), 8usize, 128usize),
+            (OledConfig::sh1106_128x64(), 8usize, 132usize),
+        ];
+        let budgets = [17usize, 33, 65, 129]; // 16, 32, 64, 128 data bytes + 1 control byte
+
+        for (cfg, pages, gram_cols) in configs {
+            let full_row: Vec<u8> = (0u8..128).map(|i| i.wrapping_mul(3) ^ 0x5A).collect();
+            for &budget in &budgets {
+                let mut drv = Ssd1306I2c::new(
+                    RecordingI2c {
+                        packets: Vec::new(),
+                    },
+                    cfg,
+                )
+                .with_max_i2c_write(budget);
+                assert_eq!(drv.max_data_chunk(), budget - 1);
+
+                for p in 0..pages as u8 {
+                    drv.flush_page(p, 0, &full_row).unwrap();
+                }
+                // Out-of-bounds page and empty payload are no-ops.
+                drv.flush_page(pages as u8, 0, &full_row).unwrap();
+                drv.flush_page(0, 0, &[]).unwrap();
+
+                let bus = drv.into_inner();
+                let (gram, metrics) =
+                    decode_oled_i2c_stream(&bus.packets, cfg.i2c_addr, pages, gram_cols);
+
+                assert!(
+                    metrics.max_tx_len <= budget,
+                    "tx {} exceeded budget {budget}",
+                    metrics.max_tx_len
+                );
+                let expected_data_tx_per_page = full_row.len().div_ceil(budget - 1);
+                assert_eq!(metrics.cmd_tx_count, pages);
+                assert_eq!(metrics.data_tx_count, pages * expected_data_tx_per_page);
+                assert_eq!(metrics.payload_bytes, pages * 128);
+                assert_eq!(
+                    metrics.overhead_bytes,
+                    pages * 4 + pages * expected_data_tx_per_page
+                );
+
+                let off = cfg.column_offset as usize;
+                for row in &gram {
+                    assert_eq!(&row[off..off + 128], full_row.as_slice());
+                }
+            }
+
+            // Edge columns & short tail packet clipping under a 17-byte (16B data) budget.
+            let mut drv = Ssd1306I2c::new(
+                RecordingI2c {
+                    packets: Vec::new(),
+                },
+                cfg,
+            )
+            .with_max_i2c_write(17);
+            let tail_data: Vec<u8> = (0u8..50).map(|i| 0xA0u8.wrapping_add(i)).collect();
+            drv.flush_page(0, -2, &[0x11, 0x22, 0x33, 0x44]).unwrap(); // clips to x=0, [0x33, 0x44]
+            drv.flush_page(1, 126, &[0x77, 0x88, 0x99, 0xAA]).unwrap(); // clips to x=126, [0x77, 0x88]
+            drv.flush_page(2, 10, &tail_data).unwrap(); // 16 + 16 + 16 + 2 short tail
+
+            let bus = drv.into_inner();
+            let (gram, metrics) =
+                decode_oled_i2c_stream(&bus.packets, cfg.i2c_addr, pages, gram_cols);
+            assert!(metrics.max_tx_len <= 17);
+            assert_eq!(metrics.cmd_tx_count, 3);
+            assert_eq!(metrics.data_tx_count, 1 + 1 + 4);
+            assert_eq!(metrics.payload_bytes, 2 + 2 + 50);
+            assert_eq!(metrics.overhead_bytes, 3 * 4 + 6);
+            assert_eq!(metrics.last_page, Some(2));
+            assert_eq!(metrics.last_hw_col, Some(10 + cfg.column_offset));
+
+            let off = cfg.column_offset as usize;
+            assert_eq!(&gram[0][off..off + 2], &[0x33, 0x44]);
+            assert_eq!(&gram[1][off + 126..off + 128], &[0x77, 0x88]);
+            assert_eq!(&gram[2][off + 10..off + 60], tail_data.as_slice());
+        }
+    }
+
     struct ToggleInputPin(bool);
     impl PinErr for ToggleInputPin {
         type Error = Infallible;

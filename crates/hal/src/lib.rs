@@ -1308,16 +1308,46 @@ fn clip_oled_page(config: OledConfig, page: u8, x0: i32, bytes: &[u8]) -> Option
     Some((hw_col, &bytes[start..start + len]))
 }
 
+/// Default maximum OLED I²C data payload bytes per transaction (excluding the `0x40` control byte).
+pub const OLED_I2C_DEFAULT_DATA_CHUNK: usize = 128;
+
 /// Zero-heap I2C SSD1306 / SH1106 / CH1116 paged OLED driver implementing [`MonoPageSink`].
 pub struct Ssd1306I2c<I2C> {
     i2c: I2C,
     config: OledConfig,
+    max_data_chunk: usize,
 }
 
 impl<I2C> Ssd1306I2c<I2C> {
-    /// Creates an I2C OLED driver with the given `config`.
+    /// Creates an I2C OLED driver with the given `config` and default 128-byte data chunks
+    /// (129 wire bytes including the `0x40` control byte).
     pub const fn new(i2c: I2C, config: OledConfig) -> Self {
-        Self { i2c, config }
+        Self {
+            i2c,
+            config,
+            max_data_chunk: OLED_I2C_DEFAULT_DATA_CHUNK,
+        }
+    }
+
+    /// Limits each I²C data write transaction to at most `max_write_bytes` wire bytes
+    /// (including the leading `0x40` control byte). Payload size is clamped to `1..=128`.
+    #[inline]
+    pub const fn with_max_i2c_write(mut self, max_write_bytes: usize) -> Self {
+        let payload = max_write_bytes.saturating_sub(1);
+        self.max_data_chunk = if payload == 0 {
+            1
+        } else if payload > OLED_I2C_DEFAULT_DATA_CHUNK {
+            OLED_I2C_DEFAULT_DATA_CHUNK
+        } else {
+            payload
+        };
+        self
+    }
+
+    /// Maximum data payload bytes sent per I²C transaction (excluding the `0x40` control byte).
+    #[inline]
+    pub const fn max_data_chunk(&self) -> usize {
+        self.max_data_chunk
     }
 
     /// OLED configuration.
@@ -1385,10 +1415,10 @@ impl<I2C: I2c> MonoPageSink for Ssd1306I2c<I2C> {
             .write(self.config.i2c_addr, &addr_pkt)
             .map_err(HalError::Bus)?;
 
-        // Stream data with 0x40 control prefix in 128-byte chunks (128x64 page = 1 I2C transaction).
-        let mut data_pkt = [0u8; 129];
+        // Stream data with 0x40 control prefix in `max_data_chunk`-byte chunks.
+        let mut data_pkt = [0u8; OLED_I2C_DEFAULT_DATA_CHUNK + 1];
         data_pkt[0] = 0x40;
-        for chunk in slice.chunks(128) {
+        for chunk in slice.chunks(self.max_data_chunk) {
             data_pkt[1..1 + chunk.len()].copy_from_slice(chunk);
             self.i2c
                 .write(self.config.i2c_addr, &data_pkt[..1 + chunk.len()])
