@@ -19,6 +19,7 @@ pub mod render;
 pub mod surface;
 pub mod text;
 pub mod tier;
+pub mod trace;
 pub mod ui;
 
 pub use crate::icons::{
@@ -60,6 +61,10 @@ pub use text::FixedText;
 pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
+};
+pub use trace::{
+    FrameTiming, FrameTraceBuffer, LatencySummary, TraceEvent, TraceStage,
+    compute_latency_summary, summarize_frame,
 };
 pub use ui::{
     App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui,
