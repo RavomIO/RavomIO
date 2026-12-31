@@ -808,3 +808,5 @@ pub mod frame_budget;
 pub mod frame_debugger;
 
 pub mod present_bench;
+
+pub mod split_pane;

@@ -20,6 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ravomio_host::split_pane::{SplitHandle, ThreePaneState};
 use ravomio_host::{OsPal, OsWindowConfig, run_window};
 use ravomio_ui::pal::{InputTracker, Pal, PalEvent};
 use ravomio_ui::{
@@ -31,6 +32,10 @@ use ravomio_ui::{
 
 const STUDIO_W: i32 = 960;
 const STUDIO_H: i32 = 580;
+
+const fn workspace_area() -> IRect {
+    IRect::new(8, 44, STUDIO_W - 16, STUDIO_H - 52)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeviceProfile {
@@ -217,6 +222,7 @@ struct DesignerProject {
     toast_frames: u32,
     export_btn_rect: IRect,
     export_path: PathBuf,
+    split: ThreePaneState,
 }
 
 impl DesignerProject {
@@ -234,6 +240,7 @@ impl DesignerProject {
             toast_frames: 0,
             export_btn_rect: IRect::new(752, 6, 104, 24),
             export_path,
+            split: ThreePaneState::new(174, 230, 120, 260, 160, 8),
         };
         proj.load_preset_for_profile(DeviceProfile::Oled128x64);
         proj
@@ -918,8 +925,7 @@ fn render_device_preview(
     }
 }
 
-fn stage_device_origin(profile: DeviceProfile) -> (IRect, IRect, i32) {
-    let stage_panel = IRect::new(190, 44, 524, 528);
+fn stage_device_origin(profile: DeviceProfile, stage_panel: IRect) -> (IRect, IRect, i32) {
     let (dw, dh) = profile.resolution();
     let zoom = profile.zoom();
     let zw = dw * zoom;
@@ -930,9 +936,28 @@ fn stage_device_origin(profile: DeviceProfile) -> (IRect, IRect, i32) {
 }
 
 fn handle_stage_pointer(proj: &mut DesignerProject, input: Input) -> Input {
+    let area = workspace_area();
+    let layout = proj.split.layout(area);
     let profile = proj.profile();
     let (dw, dh) = profile.resolution();
-    let (_, dev_view, zoom) = stage_device_origin(profile);
+    let (_, dev_view, zoom) = stage_device_origin(profile, layout.center);
+
+    // Handle constrained three-pane splitter dragging before stage interactions.
+    let just_pressed = input.pointer_down && !proj.pointer_was_down;
+    if !input.pointer_down {
+        proj.split.pointer_up();
+    } else if let Some((mx, my)) = input.pointer {
+        if just_pressed && proj.split.pointer_down(area, mx, my) {
+            proj.pointer_was_down = true;
+            proj.drag = None;
+            return Input::default();
+        }
+        if proj.split.pointer_move(area, mx) {
+            proj.pointer_was_down = true;
+            proj.drag = None;
+            return Input::default();
+        }
+    }
 
     // In Live Interactive Mode (`mode_idx == 1`), translate studio pointer into device coordinates!
     if proj.mode_idx == 1 {
@@ -954,7 +979,6 @@ fn handle_stage_pointer(proj: &mut DesignerProject, input: Input) -> Input {
     }
 
     // Edit Mode (`mode_idx == 0`): Mouse Drag-and-Drop + Bottom-Right Corner Resize!
-    let just_pressed = input.pointer_down && !proj.pointer_was_down;
     proj.pointer_was_down = input.pointer_down;
 
     if !input.pointer_down {
@@ -1096,47 +1120,59 @@ fn draw_studio_frame(
         proj.load_preset_for_profile(p);
     }
 
-    // 2. Left Component Toolbox (`x = 8..182, y = 44..572`)
+    let layout = proj.split.layout(workspace_area());
+
+    // 2. Left Component Toolbox (hidden in collapsed mode)
     let mut spawn_req: Option<WidgetKind> = None;
-    ui.at(IRect::new(8, 44, 174, 528), |ui| {
-        ui.card(Style::column().w(174).h(528).p(8).gap(6), |ui| {
-            ui.heading("组件库 (点击添加)");
-            let palette = [
-                (IconName::Type, WidgetKind::Label),
-                (IconName::Mouse, WidgetKind::Button),
-                (IconName::Power, WidgetKind::Switch),
-                (IconName::SquareCheck, WidgetKind::Checkbox),
-                (IconName::DownloadLine, WidgetKind::Progress),
-                (IconName::Settings, WidgetKind::Slider),
-                (IconName::Compass, WidgetKind::Gauge),
-                (IconName::SplitView, WidgetKind::Segmented),
-                (IconName::Tag, WidgetKind::Badge),
-                (IconName::Cpu, WidgetKind::Icon),
-            ];
-            for (ic, kind) in palette {
-                if ui
-                    .icon_button(
-                        ic,
-                        kind.cn_name(),
-                        ButtonVariant::Secondary,
-                        Style::new().w(156).h(26).rounded(1),
-                    )
-                    .clicked()
-                {
-                    spawn_req = Some(kind);
-                }
-            }
-            ui.divider();
-            ui.muted("按住画布控件直接拖拽");
-            ui.muted("拖动右下角锚点调大小");
+    if !layout.collapsed {
+        ui.at(layout.left, |ui| {
+            ui.card(
+                Style::column()
+                    .w(layout.left.width())
+                    .h(layout.left.height())
+                    .p(8)
+                    .gap(6),
+                |ui| {
+                    ui.heading("组件库 (点击添加)");
+                    let palette = [
+                        (IconName::Type, WidgetKind::Label),
+                        (IconName::Mouse, WidgetKind::Button),
+                        (IconName::Power, WidgetKind::Switch),
+                        (IconName::SquareCheck, WidgetKind::Checkbox),
+                        (IconName::DownloadLine, WidgetKind::Progress),
+                        (IconName::Settings, WidgetKind::Slider),
+                        (IconName::Compass, WidgetKind::Gauge),
+                        (IconName::SplitView, WidgetKind::Segmented),
+                        (IconName::Tag, WidgetKind::Badge),
+                        (IconName::Cpu, WidgetKind::Icon),
+                    ];
+                    let btn_w = (layout.left.width() - 18).max(40);
+                    for (ic, kind) in palette {
+                        if ui
+                            .icon_button(
+                                ic,
+                                kind.cn_name(),
+                                ButtonVariant::Secondary,
+                                Style::new().w(btn_w).h(26).rounded(1),
+                            )
+                            .clicked()
+                        {
+                            spawn_req = Some(kind);
+                        }
+                    }
+                    ui.divider();
+                    ui.muted("按住画布控件直接拖拽");
+                    ui.muted("拖动右下角锚点调大小");
+                },
+            );
         });
-    });
+    }
     if let Some(k) = spawn_req {
         proj.spawn_widget(k);
     }
 
-    // 3. Center WYSIWYG Device Stage (`x = 190..714, y = 44..572`)
-    let (stage_panel, dev_view, zoom) = stage_device_origin(proj.profile());
+    // 3. Center WYSIWYG Device Stage
+    let (stage_panel, dev_view, zoom) = stage_device_origin(proj.profile(), layout.center);
     ui.at(stage_panel, |ui| {
         ui.card(
             Style::column()
@@ -1266,14 +1302,21 @@ fn draw_studio_frame(
         }
     }
 
-    // 4. Right Property Inspector & Live Code Preview (`x = 722..952, y = 44..572`)
+    // 4. Right Property Inspector & Live Code Preview (hidden in collapsed mode)
     let (dev_w, dev_h) = proj.profile().resolution();
     let mut delete_selected = false;
     let mut move_up = false;
     let mut move_down = false;
 
-    ui.at(IRect::new(722, 44, 230, 528), |ui| {
-        ui.card(Style::column().w(230).h(528).p(8).gap(6), |ui| {
+    if !layout.collapsed {
+        ui.at(layout.right, |ui| {
+            ui.card(
+                Style::column()
+                    .w(layout.right.width())
+                    .h(layout.right.height())
+                    .p(8)
+                    .gap(6),
+                |ui| {
             ui.heading("属性面板 & 代码预览");
             if let Some(sel_idx) = proj.selected
                 && let Some(node) = proj.nodes.get_mut(sel_idx)
@@ -1394,6 +1437,27 @@ fn draw_studio_frame(
             }
         });
     });
+    }
+
+    // Render thin visual splitter hairlines between panes
+    {
+        let c = ui.canvas_mut();
+        for (handle, line_opt) in [
+            (SplitHandle::Left, layout.left_divider),
+            (SplitHandle::Right, layout.right_divider),
+        ] {
+            if let Some(line) = line_opt {
+                let active =
+                    proj.split.dragging() == Some(handle) || proj.split.focused() == Some(handle);
+                let col = if active {
+                    Color::from_hex(0x38BDF8)
+                } else {
+                    theme.border
+                };
+                c.fill_rect(line, col);
+            }
+        }
+    }
 
     if let Some(idx) = proj.selected {
         if delete_selected && idx < proj.nodes.len() {
@@ -1488,7 +1552,10 @@ fn main() -> Result<(), String> {
                             false,
                         );
                         // Simulate real mouse drag-and-drop on widget #2 (`Switch` at x=2, y=19):
-                        let (_, dev_view, zoom) = stage_device_origin(proj.profile());
+                        let (_, dev_view, zoom) = stage_device_origin(
+                            proj.profile(),
+                            proj.split.layout(workspace_area()).center,
+                        );
                         let grab_x = dev_view.x0 + 12 * zoom;
                         let grab_y = dev_view.y0 + 24 * zoom;
                         pal.push_event(PalEvent::PointerMove {
@@ -1502,7 +1569,10 @@ fn main() -> Result<(), String> {
                     }
                     2 => {
                         // Drag Switch right & up by (+8, -3) device pixels (snapped to grid!)
-                        let (_, dev_view, zoom) = stage_device_origin(proj.profile());
+                        let (_, dev_view, zoom) = stage_device_origin(
+                            proj.profile(),
+                            proj.split.layout(workspace_area()).center,
+                        );
                         let drop_x = dev_view.x0 + 20 * zoom;
                         let drop_y = dev_view.y0 + 21 * zoom;
                         pal.push_event(PalEvent::PointerMove {
@@ -1511,7 +1581,10 @@ fn main() -> Result<(), String> {
                         });
                     }
                     3 => {
-                        let (_, dev_view, zoom) = stage_device_origin(proj.profile());
+                        let (_, dev_view, zoom) = stage_device_origin(
+                            proj.profile(),
+                            proj.split.layout(workspace_area()).center,
+                        );
                         let drop_x = dev_view.x0 + 20 * zoom;
                         let drop_y = dev_view.y0 + 21 * zoom;
                         pal.push_event(PalEvent::PointerUp {
