@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub mod int01;
 
@@ -231,28 +234,112 @@ pub fn validate_scaffold_target(dir: &Path, board: &str, init: bool) -> Result<S
     Ok(name.to_owned())
 }
 
+struct ScaffoldLedger {
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl ScaffoldLedger {
+    fn new() -> Self {
+        Self {
+            created_files: Vec::new(),
+            created_dirs: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn create_dir(&mut self, path: &Path) -> Result<()> {
+        fs::create_dir(path)?;
+        self.created_dirs.push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn create_dir_all(&mut self, path: &Path) -> Result<()> {
+        let mut missing = Vec::new();
+        let mut cur = Some(path);
+        while let Some(p) = cur {
+            if p.exists() {
+                break;
+            }
+            missing.push(p.to_path_buf());
+            cur = p.parent().filter(|parent| !parent.as_os_str().is_empty());
+        }
+        for dir in missing.into_iter().rev() {
+            self.create_dir(&dir)?;
+        }
+        Ok(())
+    }
+
+    fn write_new_file(&mut self, path: &Path, data: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let mut file = fs::File::create_new(path)?;
+        self.created_files.push(path.to_path_buf());
+        file.write_all(data)?;
+        Ok(())
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+
+    fn rollback(&mut self) {
+        for path in self.created_files.drain(..).rev() {
+            let _ = fs::remove_file(path);
+        }
+        for path in self.created_dirs.drain(..).rev() {
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+impl Drop for ScaffoldLedger {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.rollback();
+        }
+    }
+}
+
 pub fn scaffold(dir: &Path, board: String, init: bool, ui: bool) -> Result<()> {
+    scaffold_with_injector(dir, board, init, ui, |_| Ok(()))
+}
+
+fn scaffold_with_injector(
+    dir: &Path,
+    board: String,
+    init: bool,
+    ui: bool,
+    mut fail_at: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
     let name = validate_scaffold_target(dir, &board, init)?;
     let config = toml::to_string(&Project {
         board,
         monitor_baud: 115200,
         render: None,
     })?;
+    let mut ledger = ScaffoldLedger::new();
     if !init {
-        fs::create_dir(dir)
+        ledger
+            .create_dir(dir)
             .with_context(|| format!("无法创建项目目录 {}；目标路径必须不存在", dir.display()))?;
     }
-    write_scaffold_files(dir, &name, config, ui).with_context(|| {
-        format!(
-            "写入工程中断，残留路径：{}（未自动删除任何目录，请检查后处理）",
-            dir.display()
-        )
-    })
+    write_scaffold_files_with_ledger(dir, &name, config, ui, &mut ledger, &mut fail_at)
+        .with_context(|| format!("写入工程中断，已自动清理本次新增文件与目录：{}", dir.display()))?;
+    ledger.commit();
+    Ok(())
 }
 
-fn write_scaffold_files(dir: &Path, name: &str, config: String, ui: bool) -> Result<()> {
-    fs::create_dir(dir.join("src"))?;
-    fs::create_dir(dir.join(".cargo"))?;
+fn write_scaffold_files_with_ledger(
+    dir: &Path,
+    name: &str,
+    config: String,
+    ui: bool,
+    ledger: &mut ScaffoldLedger,
+    fail_at: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    ledger.create_dir(&dir.join("src"))?;
+    ledger.create_dir(&dir.join(".cargo"))?;
     let mut manifest = include_str!("../template/manifest.toml").replace("@name@", name);
     if ui {
         manifest
@@ -279,12 +366,13 @@ fn write_scaffold_files(dir: &Path, name: &str, config: String, ui: bool) -> Res
         (".gitignore", "target/\n".into()),
     ];
     if ui {
-        fs::create_dir(dir.join("preview"))?;
+        ledger.create_dir(&dir.join("preview"))?;
         let runtime: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/runtime.rs"));
         for &(path, source) in runtime {
+            fail_at(path)?;
             let dest = dir.join(path);
-            fs::create_dir_all(dest.parent().unwrap())?;
-            fs::write(dest, source)?;
+            ledger.create_dir_all(dest.parent().unwrap())?;
+            ledger.write_new_file(&dest, source.as_bytes())?;
         }
         let mut workspace: toml::Table = toml::from_str(include_str!("../../../Cargo.toml"))?;
         workspace["workspace"]["members"] = toml::Value::try_from(["crates/*"])?;
@@ -308,8 +396,8 @@ fn write_scaffold_files(dir: &Path, name: &str, config: String, ui: bool) -> Res
         ]);
     }
     for (path, data) in files {
-        use std::io::Write;
-        fs::File::create_new(dir.join(path))?.write_all(data.as_bytes())?;
+        fail_at(path)?;
+        ledger.write_new_file(&dir.join(path), data.as_bytes())?;
     }
     Ok(())
 }
@@ -418,5 +506,69 @@ strip_buffer_bytes = 9088
         assert!(catcat_rs.contains("PwmFadeState"));
         assert!(catcat_rs.contains("FramePacer"));
         assert!(catcat_rs.contains("避坑检查清单"));
+    }
+
+    #[test]
+    fn scaffold_new_rolls_back_on_write_failure_and_allows_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("demo_new");
+
+        for stage in ["Cargo.toml", "src/main.rs", ".cargo/config.toml"] {
+            let err = scaffold_with_injector(&project_dir, BOARD.into(), false, false, |path| {
+                if path == stage {
+                    anyhow::bail!("injected failure at {path}");
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("已自动清理"));
+            assert!(
+                !project_dir.exists(),
+                "failed `new` at {stage} must remove newly created directory"
+            );
+        }
+
+        // Retry succeeds cleanly after rollback
+        scaffold(&project_dir, BOARD.into(), false, false).unwrap();
+        assert!(project_dir.join("mio.toml").is_file());
+        assert!(project_dir.join("src/main.rs").is_file());
+    }
+
+    #[test]
+    fn scaffold_init_rolls_back_only_created_entries_and_preserves_existing_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("demo_init");
+        fs::create_dir(&project_dir).unwrap();
+
+        let err = scaffold_with_injector(&project_dir, BOARD.into(), true, true, |path| {
+            if path == "src/view.rs" {
+                anyhow::bail!("injected failure at {path}");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("已自动清理"));
+        assert!(project_dir.is_dir(), "existing dir for `init` must remain");
+        assert!(
+            fs::read_dir(&project_dir).unwrap().next().is_none(),
+            "all newly created files and subdirs must be removed"
+        );
+
+        // Retry succeeds cleanly
+        scaffold(&project_dir, BOARD.into(), true, true).unwrap();
+        assert!(project_dir.join("src/view.rs").is_file());
+    }
+
+    #[test]
+    fn scaffold_conflict_preserves_user_file_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("demo_conflict");
+        fs::create_dir(&project_dir).unwrap();
+        let user_file = project_dir.join("mio.toml");
+        let original = b"user-owned-bytes\x00\xff";
+        fs::write(&user_file, original).unwrap();
+
+        assert!(scaffold(&project_dir, BOARD.into(), true, false).is_err());
+        assert_eq!(fs::read(&user_file).unwrap(), original);
     }
 }
