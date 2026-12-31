@@ -9,6 +9,7 @@ pub mod accel;
 pub mod cjk_fonts;
 pub mod damage;
 pub mod declarative;
+pub mod event_queue;
 pub mod font;
 pub mod icon;
 pub mod icons;
@@ -34,6 +35,9 @@ pub use declarative::{
     LayoutAxis, LayoutConstraint, MAX_UI_NODES, NodeKind, ParseErrorKind, RenderSummary,
     ResponsiveTokens, ScreenTier, SizeConstraint, SpecError, ThemeToken, UI_SPEC_VERSION, UiNode,
     UiSpec, VisibilityMask,
+};
+pub use event_queue::{
+    BoundedEventQueue, EventRecoveryState, InputEvent, KeySnapshot, OverflowFlags,
 };
 pub use font::{
     BitmapFont, FONT_5X7, Font5x7, PackedFont, PackedGlyph, TextFont, WrappedLineIter,
