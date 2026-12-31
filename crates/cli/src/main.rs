@@ -4,7 +4,11 @@ mod timings;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cargo_metadata::Message;
 use clap::{Args, Parser, Subcommand};
-use ravomio_core::{BOARD, Project, TARGET, scaffold, validate_scaffold_target};
+use ravomio_core::{
+    BOARD, Project, TARGET,
+    flash_plan::{build_flash_plan, espflash_args, format_flash_plan},
+    scaffold, validate_scaffold_target,
+};
 use serde::Serialize;
 use std::{
     env,
@@ -25,8 +29,8 @@ const AFTER_HELP: &str = "\
 
   构建与上板
     mio build               仅交叉编译并输出唯一固件路径（不写入设备）
-    mio flash               编译固件并写入目标设备
-    mio run [--timings]     编译、写入设备，成功后进入串口监视（可选分阶段计时）
+    mio flash [--dry-run]   编译固件并写入目标设备（--dry-run 仅预览计划）
+    mio run [--dry-run] [--timings]  编译、写入设备，成功后进入串口监视（可选预览计划/分阶段计时）
     mio monitor             仅打开串口监视（不重新编译、不写入设备）
 
   排障与维护
@@ -90,7 +94,13 @@ enum Action {
     },
     /// 编译固件并写入目标设备
     #[command(visible_alias = "f")]
-    Flash(Upload),
+    Flash {
+        #[command(flatten)]
+        upload: Upload,
+        /// 以带版本号的 JSON 文档输出烧录计划（仅配合 --dry-run 使用）
+        #[arg(long)]
+        json: bool,
+    },
     /// 编译、写入目标设备并进入串口监视
     #[command(visible_alias = "r")]
     Run {
@@ -137,6 +147,9 @@ struct Upload {
     release: bool,
     #[arg(short, long)]
     port: Option<String>,
+    /// 仅输出只读烧录计划，不编译、不打开端口、不写入设备
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug)]
@@ -310,24 +323,35 @@ fn build_firmware(release: bool, catcat: bool, inherit_stderr: bool) -> std::res
     Ok(images.remove(0))
 }
 
-fn device(action: &str, port: Option<String>) -> Command {
+fn device(action: &str, port: Option<String>, monitor_baud: Option<u32>) -> Command {
     let mut cmd = Command::new("espflash");
-    cmd.args([action, "--chip", "esp32c3"]);
-    if let Some(p) = port {
-        cmd.arg("--port").arg(p);
-    }
+    cmd.args(espflash_args(action, "esp32c3", port.as_deref(), monitor_baud));
     cmd
+}
+
+fn run_flash_dry_run(command: &'static str, opts: &Upload, monitor: bool, json: bool) -> Result<()> {
+    let project = load_project_guided()?;
+    let plan = build_flash_plan(
+        &project,
+        command,
+        opts.release,
+        opts.catcat,
+        opts.port.as_deref(),
+        monitor,
+    );
+    if json {
+        println!("{}", serde_json::to_string(&plan)?);
+    } else {
+        print!("{}", format_flash_plan(&plan));
+    }
+    Ok(())
 }
 
 fn upload(opts: Upload, monitor: bool) -> Result<()> {
     let project = load_project_guided()?;
     let image = build_firmware(opts.release, opts.catcat, true)
         .map_err(|e| anyhow!("{}", e.message()))?;
-    let mut cmd = device("flash", opts.port);
-    if monitor {
-        cmd.args(["--monitor", "--monitor-baud"])
-            .arg(project.monitor_baud.to_string());
-    }
+    let mut cmd = device("flash", opts.port, monitor.then_some(project.monitor_baud));
     execute(cmd.arg(image))
 }
 
@@ -411,7 +435,7 @@ fn run_with_timings(
     let build_ms = Some(build_start.elapsed().as_millis() as u64);
 
     let flash_start = Instant::now();
-    let mut flash_cmd = device("flash", opts.port.clone());
+    let mut flash_cmd = device("flash", opts.port.clone(), None);
     flash_cmd.arg(&image);
     let flash_res = if json {
         flash_cmd
@@ -457,7 +481,7 @@ fn run_with_timings(
         return Err(err);
     }
 
-    let mut monitor_cmd = device("monitor", opts.port);
+    let mut monitor_cmd = device("monitor", opts.port, None);
     monitor_cmd
         .arg("--monitor-baud")
         .arg(project.monitor_baud.to_string());
@@ -878,7 +902,14 @@ fn run_cli() -> Result<()> {
             catcat,
             json,
         } => run_build(release, catcat, json),
-        Action::Flash(opts) => upload(opts, false),
+        Action::Flash { upload: opts, json } => {
+            if opts.dry_run {
+                run_flash_dry_run("flash", &opts, false, json)
+            } else {
+                ensure!(!json, "`--json` 需配合 `--dry-run` 使用");
+                upload(opts, false)
+            }
+        }
         Action::Run {
             upload: opts,
             timings: use_timings,
@@ -886,17 +917,20 @@ fn run_cli() -> Result<()> {
             expect,
             json,
         } => {
-            if use_timings {
+            if opts.dry_run {
+                ensure!(!use_timings, "`--dry-run` 与 `--timings` 不能同时使用");
+                run_flash_dry_run("run", &opts, true, json)
+            } else if use_timings {
                 run_with_timings(opts, timings_timeout, expect, json)
             } else {
-                ensure!(!json, "`--json` 需配合 `--timings` 使用");
+                ensure!(!json, "`--json` 需配合 `--dry-run` 或 `--timings` 使用");
                 upload(opts, true)
             }
         }
         Action::Monitor { port, baud } => {
             let project = load_project_guided()?;
             execute(
-                device("monitor", port)
+                device("monitor", port, None)
                     .arg("--monitor-baud")
                     .arg(baud.unwrap_or(project.monitor_baud).to_string()),
             )
