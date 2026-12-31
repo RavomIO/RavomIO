@@ -247,6 +247,62 @@ pub struct StreamWindowStats {
     pub overlapped_strips: u32,
 }
 
+/// Supported ST7789 display rotation modes derived from `MADCTL` (`MY`, `MX`, `MV`) bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PanelRotation {
+    /// `0°` (`MY=0, MX=0, MV=0`, `madctl & 0xE0 == 0x00`).
+    Deg0,
+    /// `90°` (`MY=0, MX=1, MV=1`, `madctl & 0xE0 == 0x60`).
+    Deg90,
+    /// `180°` (`MY=1, MX=1, MV=0`, `madctl & 0xE0 == 0xC0`).
+    Deg180,
+    /// `270°` (`MY=1, MX=0, MV=1`, `madctl & 0xE0 == 0xA0`).
+    Deg270,
+}
+
+/// Diagnostic error returned when a `MADCTL` byte encodes an unsupported rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct UnsupportedRotation {
+    /// Full `MADCTL` (`0x36`) value that could not be mapped to a [`PanelRotation`].
+    pub madctl: u8,
+}
+
+impl PanelRotation {
+    /// Mask of the ST7789 `MADCTL` rotation bits (`MY | MX | MV`).
+    pub const MADCTL_MASK: u8 = 0xE0;
+
+    /// Parses the rotation bits (`MY`, `MX`, `MV`) of a `MADCTL` (`0x36`) register value.
+    #[inline]
+    pub const fn from_madctl(madctl: u8) -> Result<Self, UnsupportedRotation> {
+        match madctl & Self::MADCTL_MASK {
+            0x00 => Ok(Self::Deg0),
+            0x60 => Ok(Self::Deg90),
+            0xC0 => Ok(Self::Deg180),
+            0xA0 => Ok(Self::Deg270),
+            _ => Err(UnsupportedRotation { madctl }),
+        }
+    }
+
+    /// Returns the `MY | MX | MV` bits corresponding to this rotation.
+    #[inline]
+    pub const fn madctl_bits(self) -> u8 {
+        match self {
+            Self::Deg0 => 0x00,
+            Self::Deg90 => 0x60,
+            Self::Deg180 => 0xC0,
+            Self::Deg270 => 0xA0,
+        }
+    }
+
+    /// Returns `true` when `X` and `Y` axes are swapped (`90°` / `270°`).
+    #[inline]
+    pub const fn swaps_axes(self) -> bool {
+        matches!(self, Self::Deg90 | Self::Deg270)
+    }
+}
+
 /// Panel geometry, GRAM offset, and orientation settings for [`St7789`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -314,6 +370,47 @@ impl St7789Config {
             return 0;
         }
         adaptive_chunk_rows(buf_pixels, clipped.width() as usize, clipped.height() as usize)
+    }
+
+    /// Parses [`PanelRotation`] from `self.madctl`.
+    #[inline]
+    pub const fn rotation(self) -> Result<PanelRotation, UnsupportedRotation> {
+        PanelRotation::from_madctl(self.madctl)
+    }
+
+    /// Maps a logical display/UI coordinate `(x, y)` to the unrotated physical panel coordinate.
+    #[inline]
+    pub const fn logical_to_panel(self, x: i32, y: i32) -> Result<(i32, i32), UnsupportedRotation> {
+        match self.rotation() {
+            Ok(PanelRotation::Deg0) => Ok((x, y)),
+            Ok(PanelRotation::Deg90) => Ok((self.height - 1 - y, x)),
+            Ok(PanelRotation::Deg180) => Ok((self.width - 1 - x, self.height - 1 - y)),
+            Ok(PanelRotation::Deg270) => Ok((y, self.width - 1 - x)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Maps an unrotated physical panel/touch coordinate `(px, py)` back to logical coordinates.
+    #[inline]
+    pub const fn panel_to_logical(self, px: i32, py: i32) -> Result<(i32, i32), UnsupportedRotation> {
+        match self.rotation() {
+            Ok(PanelRotation::Deg0) => Ok((px, py)),
+            Ok(PanelRotation::Deg90) => Ok((py, self.height - 1 - px)),
+            Ok(PanelRotation::Deg180) => Ok((self.width - 1 - px, self.height - 1 - py)),
+            Ok(PanelRotation::Deg270) => Ok((self.width - 1 - py, px)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Maps a logical rectangle to the inclusive `(xs, ys, xe, ye)` ST7789 GRAM window
+    /// after applying `x_offset` / `y_offset`, matching `CASET`/`RASET` addressing.
+    #[inline]
+    pub const fn window_to_gram(self, rect: IRect) -> (u16, u16, u16, u16) {
+        let xs = (rect.x0 as u16).saturating_add(self.x_offset);
+        let xe = ((rect.x1 - 1) as u16).saturating_add(self.x_offset);
+        let ys = (rect.y0 as u16).saturating_add(self.y_offset);
+        let ye = ((rect.y1 - 1) as u16).saturating_add(self.y_offset);
+        (xs, ys, xe, ye)
     }
 }
 

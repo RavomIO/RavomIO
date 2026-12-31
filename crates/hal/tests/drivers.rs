@@ -967,4 +967,70 @@ mod dma {
         assert_eq!(res2, Err(HalError::Bus("spi_init_failed")));
         assert_eq!(*log_err2.borrow(), vec!["sck_high", "step2_err"]);
     }
+
+    #[test]
+    fn st7789_rotation_transforms_round_trip_and_reject_unsupported_madctl() {
+        use ravomio_hal::{PanelRotation, St7789Config, UnsupportedRotation};
+
+        let rotations = [
+            (PanelRotation::Deg0, 0x00, false),
+            (PanelRotation::Deg90, 0x60, true),
+            (PanelRotation::Deg180, 0xC0, false),
+            (PanelRotation::Deg270, 0xA0, true),
+        ];
+
+        for (expected_rot, madctl, swaps) in rotations {
+            let cfg = St7789Config {
+                width: 284,
+                height: 240,
+                x_offset: 18,
+                y_offset: 0,
+                madctl: madctl | 0x08, // include BGR bit to ensure only MY/MX/MV are checked
+                invert_colors: true,
+            };
+            assert_eq!(cfg.rotation(), Ok(expected_rot));
+            assert_eq!(expected_rot.madctl_bits(), madctl);
+            assert_eq!(expected_rot.swaps_axes(), swaps);
+
+            // Corners, center, and a non-square local window (47x42 at (10, 20)).
+            let samples = [
+                (0, 0),
+                (cfg.width - 1, 0),
+                (0, cfg.height - 1),
+                (cfg.width - 1, cfg.height - 1),
+                (cfg.width / 2, cfg.height / 2),
+                (10, 20),
+                (56, 20),
+                (10, 61),
+                (56, 61),
+            ];
+
+            for (lx, ly) in samples {
+                let (px, py) = cfg.logical_to_panel(lx, ly).unwrap();
+                let back = cfg.panel_to_logical(px, py).unwrap();
+                assert_eq!(
+                    back,
+                    (lx, ly),
+                    "round-trip failed for {:?} at ({lx}, {ly}) -> ({px}, {py})",
+                    expected_rot
+                );
+            }
+
+            // GRAM window applies panel offsets identically across rotations.
+            let win = IRect::new(10, 20, 47, 42);
+            assert_eq!(cfg.window_to_gram(win), (28, 20, 74, 61));
+        }
+
+        // Unsupported (MY, MX, MV) combinations return a diagnosable error.
+        for bad_madctl in [0x20u8, 0x40, 0x80, 0xE0, 0x28] {
+            let cfg = St7789Config {
+                madctl: bad_madctl,
+                ..St7789Config::catcat_284x240()
+            };
+            let err = UnsupportedRotation { madctl: bad_madctl };
+            assert_eq!(cfg.rotation(), Err(err));
+            assert_eq!(cfg.logical_to_panel(0, 0), Err(err));
+            assert_eq!(cfg.panel_to_logical(0, 0), Err(err));
+        }
+    }
 }
