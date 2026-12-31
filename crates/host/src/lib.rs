@@ -841,3 +841,5 @@ pub mod texture_delta;
 pub mod relayout_diag;
 
 pub mod asset_pipeline;
+
+pub mod task_dag;
