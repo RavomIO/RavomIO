@@ -26,6 +26,7 @@ pub mod rgb_vsync;
 pub mod flush;
 pub mod flush_wait;
 pub mod pm;
+pub mod suspend_rollback;
 pub mod retention;
 pub mod stack_hwm;
 pub mod timebase;
