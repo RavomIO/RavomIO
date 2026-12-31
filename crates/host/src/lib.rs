@@ -787,3 +787,6 @@ pub mod parallel_strips;
 pub mod env_invalidation;
 
 pub mod input;
+
+pub mod ime;
+pub use ime::{ImeEvent, ImeSession, ImeTransition};
