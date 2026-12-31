@@ -968,3 +968,266 @@ mod dma {
         assert_eq!(*log_err2.borrow(), vec!["sck_high", "step2_err"]);
     }
 }
+
+mod dma_recovery {
+    use ravomio_hal::{
+        DMA_MIN_BYTES, DmaDispatch, DmaFailureStage, StreamingDisplaySink,
+        stream_strips_ping_pong_recoverable,
+    };
+    use ravomio_ui::accel::AsyncDisplaySink;
+    use ravomio_ui::{IRect, Rgb565};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FaultErr {
+        Window,
+        Start,
+        Timeout,
+    }
+
+    #[derive(Clone, Copy)]
+    struct FaultPlan {
+        fail_begin: bool,
+        fail_start_on_strip: Option<usize>,
+        fail_wait_on_call: Option<usize>,
+    }
+
+    impl FaultPlan {
+        const fn none() -> Self {
+            Self {
+                fail_begin: false,
+                fail_start_on_strip: None,
+                fail_wait_on_call: None,
+            }
+        }
+    }
+
+    struct FaultInjectSink {
+        width: i32,
+        height: i32,
+        framebuffer: Vec<Rgb565>,
+        active_window: IRect,
+        cursor_y: i32,
+        begin_calls: usize,
+        start_calls: usize,
+        wait_calls: usize,
+        busy: bool,
+        plan: FaultPlan,
+    }
+
+    impl FaultInjectSink {
+        fn new(width: i32, height: i32, plan: FaultPlan) -> Self {
+            Self {
+                width,
+                height,
+                framebuffer: vec![Rgb565::BLACK; (width * height) as usize],
+                active_window: IRect::EMPTY,
+                cursor_y: 0,
+                begin_calls: 0,
+                start_calls: 0,
+                wait_calls: 0,
+                busy: false,
+                plan,
+            }
+        }
+
+        fn write_pixels(&mut self, pixels: &[Rgb565]) {
+            let w = self.active_window.width() as usize;
+            let rows = pixels.len() / w;
+            for r in 0..rows {
+                let y = self.cursor_y + r as i32;
+                let dst_start = (y * self.width + self.active_window.x0) as usize;
+                let src_start = r * w;
+                self.framebuffer[dst_start..dst_start + w]
+                    .copy_from_slice(&pixels[src_start..src_start + w]);
+            }
+            self.cursor_y += rows as i32;
+        }
+    }
+
+    impl AsyncDisplaySink<Rgb565> for FaultInjectSink {
+        type Error = FaultErr;
+
+        fn start_dma(&mut self, rect: IRect, pixels: &[Rgb565]) -> Result<(), Self::Error> {
+            let clipped = self.begin_window(rect)?;
+            if clipped.is_empty() {
+                return Ok(());
+            }
+            self.write_window_strip(pixels)?;
+            Ok(())
+        }
+
+        fn wait_dma_idle(&mut self) -> Result<(), Self::Error> {
+            self.wait_calls += 1;
+            if self.plan.fail_wait_on_call == Some(self.wait_calls) {
+                // Simulate prolonged busy / timeout: DMA is still busy and not confirmed stopped.
+                return Err(FaultErr::Timeout);
+            }
+            self.busy = false;
+            Ok(())
+        }
+    }
+
+    impl StreamingDisplaySink for FaultInjectSink {
+        fn bounds(&self) -> IRect {
+            IRect::new(0, 0, self.width, self.height)
+        }
+
+        fn begin_window(&mut self, rect: IRect) -> Result<IRect, Self::Error> {
+            self.begin_calls += 1;
+            assert!(!self.busy, "cannot open window while DMA is still busy");
+            if self.plan.fail_begin {
+                return Err(FaultErr::Window);
+            }
+            let clipped = rect.intersect(self.bounds());
+            self.active_window = clipped;
+            self.cursor_y = clipped.y0;
+            Ok(clipped)
+        }
+
+        fn write_window_strip(&mut self, pixels: &[Rgb565]) -> Result<DmaDispatch, Self::Error> {
+            self.start_calls += 1;
+            assert!(!self.busy, "cannot reuse/start DMA while previous strip is busy");
+            if self.plan.fail_start_on_strip == Some(self.start_calls) {
+                return Err(FaultErr::Start);
+            }
+            if pixels.is_empty() {
+                return Ok(DmaDispatch::Empty);
+            }
+            self.write_pixels(pixels);
+            if pixels.len() * 2 < DMA_MIN_BYTES {
+                Ok(DmaDispatch::DirectFifo)
+            } else {
+                self.busy = true;
+                Ok(DmaDispatch::AsyncDma)
+            }
+        }
+    }
+
+    fn pattern_pixel(x: i32, y: i32) -> Rgb565 {
+        Rgb565(((x as u16) << 5) ^ ((y as u16) * 17) ^ 0x05A3)
+    }
+
+    fn render_pattern(stripe: IRect, out: &mut [Rgb565]) {
+        let w = stripe.width() as usize;
+        for row in 0..stripe.height() {
+            let y = stripe.y0 + row;
+            for col in 0..stripe.width() {
+                let x = stripe.x0 + col;
+                out[(row as usize) * w + col as usize] = pattern_pixel(x, y);
+            }
+        }
+    }
+
+    #[test]
+    fn fault_injection_across_all_dma_stages_recovers_to_exact_reference_frame() {
+        let rect = IRect::new(0, 0, 20, 6); // 3 strips of 20x2 (40 px = 80 B >= DMA_MIN_BYTES)
+        let mut ref_sink = FaultInjectSink::new(20, 6, FaultPlan::none());
+        let mut buf_a = [Rgb565::BLACK; 40];
+        let mut buf_b = [Rgb565::BLACK; 40];
+        let ref_stats = stream_strips_ping_pong_recoverable(
+            &mut ref_sink,
+            rect,
+            &mut buf_a,
+            &mut buf_b,
+            render_pattern,
+        )
+        .unwrap();
+        assert_eq!(ref_stats.strips, 3);
+        assert_eq!(ref_stats.dma_strips, 3);
+        assert_eq!(ref_stats.overlapped_strips, 2);
+        // Normal path opens exactly ONE window (no extra full-screen flush).
+        assert_eq!(ref_sink.begin_calls, 1);
+
+        let cases = [
+            (
+                "begin_window",
+                FaultPlan {
+                    fail_begin: true,
+                    ..FaultPlan::none()
+                },
+                DmaFailureStage::BeginWindow,
+                FaultErr::Window,
+                IRect::new(0, 0, 20, 6),
+                true,
+                0,
+            ),
+            (
+                "start_transfer_strip_2",
+                FaultPlan {
+                    fail_start_on_strip: Some(2),
+                    ..FaultPlan::none()
+                },
+                DmaFailureStage::StartTransfer,
+                FaultErr::Start,
+                IRect::new(0, 2, 20, 4),
+                true,
+                1,
+            ),
+            (
+                "wait_idle_timeout",
+                FaultPlan {
+                    fail_wait_on_call: Some(1),
+                    ..FaultPlan::none()
+                },
+                DmaFailureStage::WaitIdle,
+                FaultErr::Timeout,
+                IRect::new(0, 0, 20, 6),
+                false,
+                1,
+            ),
+            (
+                "finish_idle_timeout",
+                FaultPlan {
+                    fail_wait_on_call: Some(3),
+                    ..FaultPlan::none()
+                },
+                DmaFailureStage::FinishIdle,
+                FaultErr::Timeout,
+                IRect::new(0, 4, 20, 2),
+                false,
+                3,
+            ),
+        ];
+
+        for (name, plan, expected_stage, expected_err, expected_region, expected_idle, expected_waits) in cases {
+            let mut sink = FaultInjectSink::new(20, 6, plan);
+            let err = stream_strips_ping_pong_recoverable(
+                &mut sink,
+                rect,
+                &mut buf_a,
+                &mut buf_b,
+                render_pattern,
+            )
+            .expect_err(name);
+
+            assert_eq!(err.stage, expected_stage, "{name}: stage");
+            assert_eq!(err.error, expected_err, "{name}: error");
+            assert_eq!(err.invalid_region, expected_region, "{name}: invalid_region");
+            assert_eq!(err.dma_idle_confirmed, expected_idle, "{name}: dma_idle_confirmed");
+            assert_eq!(err.can_reuse_buffers(), expected_idle, "{name}: can_reuse_buffers");
+            assert_eq!(sink.wait_calls, expected_waits, "{name}: no infinite retry");
+
+            // Clear fault plan and recover: when DMA idle wasn't confirmed, wait before reusing buffers.
+            sink.plan = FaultPlan::none();
+            if !err.can_reuse_buffers() {
+                assert!(sink.busy, "{name}: DMA must still be marked busy before confirmation");
+                sink.wait_dma_idle().unwrap();
+                assert!(!sink.busy, "{name}: DMA must be idle after confirmation");
+            }
+
+            let recovered = stream_strips_ping_pong_recoverable(
+                &mut sink,
+                err.invalid_region,
+                &mut buf_a,
+                &mut buf_b,
+                render_pattern,
+            )
+            .unwrap();
+            assert_eq!(recovered.clipped, err.invalid_region, "{name}: recovered region");
+            assert_eq!(
+                sink.framebuffer, ref_sink.framebuffer,
+                "{name}: recovered pixels must match full reference"
+            );
+        }
+    }
+}
