@@ -19,6 +19,7 @@
 
 #![no_std]
 
+pub mod input_sync;
 pub mod runtime;
 
 use core::convert::Infallible;
