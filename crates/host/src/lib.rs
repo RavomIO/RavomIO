@@ -903,3 +903,5 @@ pub mod trace_shrink;
 pub mod inspector;
 
 pub mod frame_atlas;
+
+pub mod sensor_snapshot;
