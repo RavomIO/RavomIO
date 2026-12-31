@@ -427,3 +427,5 @@ pub mod asset_arena;
 pub mod bundle;
 
 pub mod bundle_swap;
+
+pub mod gfx_deps;
