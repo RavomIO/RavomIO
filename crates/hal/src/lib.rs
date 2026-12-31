@@ -1930,3 +1930,5 @@ use embedded_hal::spi::{ErrorType as SpiErrorType, Operation};
 pub mod spi_gap_prof;
 
 pub mod pwm;
+
+pub mod input_filter;
