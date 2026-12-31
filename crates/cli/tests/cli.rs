@@ -237,13 +237,16 @@ fn doctor_and_build_json_outputs_are_machine_parseable() {
     assert_eq!(parsed["command"], "doctor");
     assert_eq!(parsed["healthy"], false);
     let checks = parsed["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 4);
-    assert!(checks.iter().any(|c| c["name"] == "espflash" && c["ok"] == false));
+    assert_eq!(checks.len(), 7);
+    assert!(checks.iter().any(|c| c["name"] == "espflash" && c["ok"] == false && c["group"] == "core" && c["required"] == true));
     assert!(
         checks
             .iter()
-            .any(|c| c["name"] == "riscv32imc-unknown-none-elf" && c["ok"] == false)
+            .any(|c| c["name"] == "riscv32imc-unknown-none-elf" && c["ok"] == false && c["group"] == "target" && c["required"] == true)
     );
+    assert!(checks.iter().any(|c| c["name"] == "cc" && c["group"] == "linker" && c["required"] == false));
+    assert!(checks.iter().any(|c| c["name"] == "fontconv" && c["group"] == "assets" && c["required"] == false));
+    assert!(checks.iter().any(|c| c["name"] == "display" && c["group"] == "host_graphics" && c["required"] == false));
 
     // Create a project and test both default `mio build` (single path stdout) and `mio build --json`.
     assert!(mio(d.path()).args(["new", "app"]).status().unwrap().success());
@@ -661,4 +664,71 @@ exit 1
         .unwrap();
     assert_eq!(boot["status"], "timeout");
     assert!(boot.get("duration_ms").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_groups_headless_version_drift_and_complete_env() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let write_stub = |dir: &Path, name: &str, body: &str| {
+        let p = dir.join(name);
+        fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    // 1. Headless CI: required tools & target OK, optional cc/fontconv/display missing -> exit 0.
+    let d1 = tempfile::tempdir().unwrap();
+    write_stub(d1.path(), "cargo", "echo 'cargo 1.89.0'");
+    write_stub(d1.path(), "rustc", "echo 'rustc 1.89.0'");
+    write_stub(d1.path(), "espflash", "echo 'espflash 3.0.0'");
+    write_stub(d1.path(), "rustup", "echo 'riscv32imc-unknown-none-elf'");
+
+    let out = mio(d1.path())
+        .env("PATH", d1.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "headless CI must pass when required checks succeed");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["healthy"], true);
+    let checks = v["checks"].as_array().unwrap();
+    let display = checks.iter().find(|c| c["name"] == "display").unwrap();
+    assert_eq!(display["group"], "host_graphics");
+    assert_eq!(display["required"], false);
+    assert_eq!(display["ok"], false);
+    assert!(display["remedy"].as_str().unwrap().contains("CI"));
+
+    // 2. Version drift: rustc 1.80.0 < MSRV 1.89 -> exit non-zero with remedy.
+    write_stub(d1.path(), "rustc", "echo 'rustc 1.80.0 (abcd 2024-07-25)'");
+    let out = mio(d1.path())
+        .env("PATH", d1.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["healthy"], false);
+    let rustc = v["checks"].as_array().unwrap().iter().find(|c| c["name"] == "rustc").unwrap();
+    assert_eq!(rustc["ok"], false);
+    assert!(rustc["remedy"].as_str().unwrap().contains("1.89"));
+
+    // 3. Complete config: all required + optional tools & DISPLAY present -> all checks ok.
+    write_stub(d1.path(), "rustc", "echo 'rustc 1.89.0'");
+    write_stub(d1.path(), "cc", "echo 'cc 14.0'");
+    write_stub(d1.path(), "fontconv", "echo 'fontconv 0.1.0'");
+    let out = mio(d1.path())
+        .env("PATH", d1.path())
+        .env("DISPLAY", ":0")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["healthy"], true);
+    assert!(v["checks"].as_array().unwrap().iter().all(|c| c["ok"] == true));
 }

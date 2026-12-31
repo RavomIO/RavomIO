@@ -168,7 +168,9 @@ impl std::error::Error for SilentExit {}
 #[derive(Serialize)]
 struct DoctorCheck {
     name: String,
+    group: &'static str,
     kind: &'static str,
+    required: bool,
     ok: bool,
     detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -507,33 +509,68 @@ fn run_with_timings(
     Ok(())
 }
 
+const MSRV_MINOR: u32 = 89;
+
+fn parse_tool_minor_version(output: &str) -> Option<(u32, u32)> {
+    // Expects formats like "rustc 1.89.0 (...)" or "cargo 1.89.0 (...)"
+    let ver = output.split_whitespace().nth(1)?;
+    let mut parts = ver.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor_str = parts.next()?;
+    let minor: u32 = minor_str.split('-').next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+fn check_tool(name: &str, group: &'static str, required: bool, remedy: &str, min_minor: Option<u32>) -> DoctorCheck {
+    let out = Command::new(name).arg("--version").output();
+    let (ok, detail, check_remedy) = match out {
+        Ok(o) if o.status.success() => {
+            let ver = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+            if let Some(req_minor) = min_minor
+                && let Some((major, minor)) = parse_tool_minor_version(&ver)
+                && (major < 1 || (major == 1 && minor < req_minor))
+            {
+                let msg = format!("{ver} (below MSRV 1.{req_minor})");
+                (
+                    false,
+                    msg,
+                    Some(format!("升级工具链：rustup update stable（最低要求 1.{req_minor}）")),
+                )
+            } else {
+                (true, if ver.is_empty() { "OK".into() } else { ver }, None)
+            }
+        }
+        _ => (false, "missing or unavailable".into(), Some(remedy.to_owned())),
+    };
+    DoctorCheck {
+        name: name.to_owned(),
+        group,
+        kind: "tool",
+        required,
+        ok,
+        detail,
+        remedy: check_remedy,
+    }
+}
+
 fn run_doctor(json: bool) -> Result<()> {
     let mut checks = Vec::new();
     let mut remedies = Vec::new();
 
-    for (tool, remedy) in [
-        ("cargo", "通过 https://rustup.rs 安装 Rust 工具链（含 cargo）"),
-        ("rustc", "通过 https://rustup.rs 安装 rustc 编译器"),
-        ("espflash", "安装烧录工具：cargo install espflash"),
+    for (tool, group, required, remedy, min_minor) in [
+        ("cargo", "core", true, "通过 https://rustup.rs 安装 Rust 工具链（含 cargo）", Some(MSRV_MINOR)),
+        ("rustc", "core", true, "通过 https://rustup.rs 安装 rustc 编译器", Some(MSRV_MINOR)),
+        ("espflash", "core", true, "安装烧录工具：cargo install espflash", None),
+        ("cc", "linker", false, "安装系统 C 链接器（如 gcc / clang）用于主机预览与 build.rs", None),
+        ("fontconv", "assets", false, "安装字体转换工具：cargo install --path tools/fontconv", None),
     ] {
-        let out = Command::new(tool).arg("--version").output();
-        let (ok, detail) = match out {
-            Ok(o) if o.status.success() => {
-                let ver = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-                (true, if ver.is_empty() { "OK".into() } else { ver })
-            }
-            _ => (false, "missing or unavailable".into()),
-        };
-        if !ok {
-            remedies.push(remedy.to_owned());
+        let c = check_tool(tool, group, required, remedy, min_minor);
+        if c.required && !c.ok
+            && let Some(r) = &c.remedy
+        {
+            remedies.push(r.clone());
         }
-        checks.push(DoctorCheck {
-            name: tool.to_owned(),
-            kind: "tool",
-            ok,
-            detail,
-            remedy: (!ok).then(|| remedy.to_owned()),
-        });
+        checks.push(c);
     }
 
     let target_remedy = format!("rustup target add {TARGET}");
@@ -562,13 +599,45 @@ fn run_doctor(json: bool) -> Result<()> {
     }
     checks.push(DoctorCheck {
         name: TARGET.to_owned(),
+        group: "target",
         kind: "rustup_target",
+        required: true,
         ok: target_ok,
         detail: target_detail,
         remedy: (!target_ok).then_some(target_remedy),
     });
 
-    let healthy = checks.iter().all(|c| c.ok);
+    #[cfg(target_os = "linux")]
+    let (display_ok, display_detail, display_remedy) = {
+        let has_display = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland {
+            (true, "wayland".into(), None)
+        } else if has_display {
+            (true, "x11".into(), None)
+        } else {
+            (
+                false,
+                "no display server (headless: DISPLAY/WAYLAND_DISPLAY unset)".into(),
+                Some("无窗口 CI 可忽略；桌面预览需设置 DISPLAY 或 WAYLAND_DISPLAY".into()),
+            )
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (display_ok, display_detail, display_remedy): (bool, String, Option<String>) =
+        (true, "native display".into(), None);
+
+    checks.push(DoctorCheck {
+        name: "display".to_owned(),
+        group: "host_graphics",
+        kind: "display",
+        required: false,
+        ok: display_ok,
+        detail: display_detail,
+        remedy: display_remedy,
+    });
+
+    let healthy = checks.iter().filter(|c| c.required).all(|c| c.ok);
 
     if json {
         let report = DoctorReport {
@@ -587,10 +656,13 @@ fn run_doctor(json: bool) -> Result<()> {
     }
 
     for c in &checks {
+        let tag = if c.required { "" } else { " [optional]" };
         if c.ok {
-            println!("{}: OK", c.name);
+            println!("[{}] {}{}: OK ({})", c.group, c.name, tag, c.detail);
+        } else if let Some(r) = &c.remedy {
+            println!("[{}] {}{}: {} -> {}", c.group, c.name, tag, c.detail, r);
         } else {
-            println!("{}: {}", c.name, c.detail);
+            println!("[{}] {}{}: {}", c.group, c.name, tag, c.detail);
         }
     }
     if !healthy {
