@@ -1,3 +1,4 @@
+mod log_filter;
 mod terminal;
 mod timings;
 
@@ -116,6 +117,16 @@ enum Action {
         port: Option<String>,
         #[arg(short, long, value_parser = clap::value_parser!(u32).range(1..))]
         baud: Option<u32>,
+        /// 按模块过滤日志行（逗号分隔，如 render,input；默认不过滤）
+        #[arg(long)]
+        filter: Option<String>,
+        /// 过滤模式下有界队列最大行数（默认 256）
+        #[arg(
+            long,
+            default_value_t = log_filter::DEFAULT_MAX_QUEUE as u64,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        max_queue: u64,
     },
     /// 清理 Cargo 构建产物（保留工程源码）
     #[command(visible_alias = "c")]
@@ -893,13 +904,41 @@ fn run_cli() -> Result<()> {
                 upload(opts, true)
             }
         }
-        Action::Monitor { port, baud } => {
+        Action::Monitor {
+            port,
+            baud,
+            filter,
+            max_queue,
+        } => {
             let project = load_project_guided()?;
-            execute(
-                device("monitor", port)
-                    .arg("--monitor-baud")
-                    .arg(baud.unwrap_or(project.monitor_baud).to_string()),
-            )
+            let mut cmd = device("monitor", port);
+            cmd.arg("--monitor-baud")
+                .arg(baud.unwrap_or(project.monitor_baud).to_string());
+            if let Some(raw_filter) = filter {
+                cmd.stdout(Stdio::piped());
+                let mut child = cmd
+                    .spawn()
+                    .with_context(|| format!("无法启动外部命令 {cmd:?}"))?;
+                let stdout = child
+                    .stdout
+                    .take()
+                    .context("无法捕获 monitor 标准输出")?;
+                let line_filter = log_filter::LineFilter::from_csv(&raw_filter);
+                let stream_res = log_filter::run_filtered_stream(
+                    stdout,
+                    std::io::stdout().lock(),
+                    line_filter,
+                    max_queue as usize,
+                );
+                let status = child
+                    .wait()
+                    .with_context(|| format!("等待外部命令退出失败 {cmd:?}"))?;
+                stream_res.context("过滤串口输出失败")?;
+                ensure!(status.success(), "命令退出非零 {cmd:?}: {status}");
+                Ok(())
+            } else {
+                execute(&mut cmd)
+            }
         }
         Action::Clean => {
             load_project_guided()?;
