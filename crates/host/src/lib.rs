@@ -13,6 +13,7 @@
 pub mod hot_reload;
 #[cfg(target_os = "linux")]
 pub mod linux_fb;
+pub mod snapshot;
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -375,6 +376,18 @@ impl OsPal {
     #[inline]
     pub fn push_event(&mut self, event: PalEvent) {
         self.events.push_back(event);
+    }
+
+    /// Returns a cloned snapshot of all unconsumed [`PalEvent`]s in FIFO order.
+    #[inline]
+    pub fn pending_events(&self) -> Vec<PalEvent> {
+        self.events.iter().copied().collect()
+    }
+
+    /// Replaces the unconsumed [`PalEvent`] queue with `events`.
+    #[inline]
+    pub fn replace_pending_events(&mut self, events: Vec<PalEvent>) {
+        self.events = events.into();
     }
 
     /// Immutable access to the virtual display surface.
