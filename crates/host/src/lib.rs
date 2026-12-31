@@ -10,6 +10,7 @@
 //! - [`OsPal`]: desktop [`Pal`] implementation with monotonic `Instant` timer and event queue.
 //! - [`run_window`]: cross-platform Wayland / X11 / Windows / macOS interactive simulator host.
 
+pub mod heatmap;
 pub mod hot_reload;
 #[cfg(target_os = "linux")]
 pub mod linux_fb;
@@ -691,7 +692,7 @@ where
 
 // --- Zero-dependency standard 24-bit RGB PNG encoder (stored deflate blocks + Adler32 + CRC32) ---
 
-fn write_png_xrgb(path: &Path, width: u32, height: u32, pixels: &[u32]) -> io::Result<()> {
+pub(crate) fn write_png_xrgb(path: &Path, width: u32, height: u32, pixels: &[u32]) -> io::Result<()> {
     let mut f = File::create(path)?;
     f.write_all(&[137, 80, 78, 71, 13, 10, 26, 10])?;
 
