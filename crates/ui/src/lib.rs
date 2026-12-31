@@ -24,6 +24,7 @@ pub mod render;
 pub mod surface;
 pub mod text;
 pub mod tier;
+pub mod timer;
 pub mod ui;
 
 pub use crate::icons::{
@@ -80,6 +81,7 @@ pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
 };
+pub use timer::{PageTimerPool, TimerControl, TimerError, TimerHandle, TimerMode};
 pub use ui::{
     App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui,
 };
