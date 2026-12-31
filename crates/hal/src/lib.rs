@@ -247,6 +247,130 @@ pub struct StreamWindowStats {
     pub overlapped_strips: u32,
 }
 
+/// Maximum parameter length allowed for a single vendor init command.
+pub const ST7789_MAX_INIT_DATA_LEN: usize = 64;
+/// Maximum post-command delay (ms) allowed for a single vendor init command.
+pub const ST7789_MAX_INIT_DELAY_MS: u32 = 5_000;
+
+/// Read-only ST7789 initialization command entry (`opcode`, parameter bytes, post-command delay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct St7789InitCmd {
+    pub cmd: u8,
+    pub data: &'static [u8],
+    pub delay_ms: u32,
+}
+
+/// Validation error returned before any SPI/GPIO activity when an init sequence is invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum St7789InitError {
+    /// Vendor command parameter slice exceeds [`ST7789_MAX_INIT_DATA_LEN`].
+    DataTooLong { cmd: u8, len: usize },
+    /// Vendor command delay exceeds [`ST7789_MAX_INIT_DELAY_MS`].
+    DelayTooLong { cmd: u8, delay_ms: u32 },
+    /// Vendor sequence attempted to send a generic lifecycle command (`SWRESET`/`SLPOUT`/`DISPON`).
+    ReservedCommand(u8),
+}
+
+impl fmt::Display for St7789InitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DataTooLong { cmd, len } => {
+                write!(f, "ST7789 init cmd 0x{cmd:02X} data too long: {len}")
+            }
+            Self::DelayTooLong { cmd, delay_ms } => {
+                write!(f, "ST7789 init cmd 0x{cmd:02X} delay too long: {delay_ms}ms")
+            }
+            Self::ReservedCommand(cmd) => {
+                write!(f, "ST7789 vendor init cannot override reserved cmd 0x{cmd:02X}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for St7789InitError {}
+
+/// Error returned by [`St7789::init_with_sequence`] / [`St7789Dma::init_with_sequence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum St7789InitRunError<B, P = Infallible> {
+    Invalid(St7789InitError),
+    Hal(HalError<B, P>),
+}
+
+impl<B: fmt::Display, P: fmt::Display> fmt::Display for St7789InitRunError<B, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(e) => write!(f, "{e}"),
+            Self::Hal(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl<B, P> core::error::Error for St7789InitRunError<B, P>
+where
+    B: fmt::Debug + fmt::Display,
+    P: fmt::Debug + fmt::Display,
+{
+}
+
+/// Separates generic ST7789 reset/sleep/display-on timing from vendor-specific init overrides.
+///
+/// Execution order:
+/// 1. Hardware reset (`reset_low_ms`, `reset_high_ms`)
+/// 2. `SWRESET` (`0x01`) + `swreset_delay_ms`
+/// 3. `SLPOUT` (`0x11`) + `slpout_delay_ms`
+/// 4. `COLMOD` (`0x3A`, `0x55`), `MADCTL` (`0x36`, `config.madctl`), `INVON`/`INVOFF`
+/// 5. `vendor_cmds` (read-only panel-specific overrides, validated before any bus write)
+/// 6. `NORON` (`0x13`) + `noron_delay_ms`
+/// 7. `DISPON` (`0x29`) + `dispon_delay_ms`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct St7789InitSequence {
+    pub reset_low_ms: u32,
+    pub reset_high_ms: u32,
+    pub swreset_delay_ms: u32,
+    pub slpout_delay_ms: u32,
+    pub noron_delay_ms: u32,
+    pub dispon_delay_ms: u32,
+    pub vendor_cmds: &'static [St7789InitCmd],
+}
+
+impl St7789InitSequence {
+    /// Default CATCAT ST7789 timing with no vendor command overrides.
+    pub const DEFAULT_CATCAT: Self = Self {
+        reset_low_ms: 10,
+        reset_high_ms: 120,
+        swreset_delay_ms: 150,
+        slpout_delay_ms: 120,
+        noron_delay_ms: 10,
+        dispon_delay_ms: 20,
+        vendor_cmds: &[],
+    };
+
+    /// Validates all vendor override entries before any GPIO toggle or SPI write occurs.
+    pub const fn validate(&self) -> Result<(), St7789InitError> {
+        let mut i = 0;
+        while i < self.vendor_cmds.len() {
+            let entry = self.vendor_cmds[i];
+            if matches!(entry.cmd, 0x01 | 0x11 | 0x29) {
+                return Err(St7789InitError::ReservedCommand(entry.cmd));
+            }
+            if entry.data.len() > ST7789_MAX_INIT_DATA_LEN {
+                return Err(St7789InitError::DataTooLong {
+                    cmd: entry.cmd,
+                    len: entry.data.len(),
+                });
+            }
+            if entry.delay_ms > ST7789_MAX_INIT_DELAY_MS {
+                return Err(St7789InitError::DelayTooLong {
+                    cmd: entry.cmd,
+                    delay_ms: entry.delay_ms,
+                });
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
 /// Panel geometry, GRAM offset, and orientation settings for [`St7789`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -373,17 +497,40 @@ where
     DC: OutputPin<Error = PinErr>,
     RST: OutputPin<Error = PinErr>,
 {
-    /// Resets and initializes the ST7789 into 16-bit RGB565 active display mode.
+    /// Resets and initializes the ST7789 into 16-bit RGB565 active display mode using
+    /// [`St7789InitSequence::DEFAULT_CATCAT`].
     pub fn init(&mut self, delay: &mut impl DelayNs) -> Result<(), HalError<SPI::Error, PinErr>> {
+        self.run_init_sequence(delay, &St7789InitSequence::DEFAULT_CATCAT)
+    }
+
+    /// Validates and executes a panel-specific initialization sequence.
+    ///
+    /// Returns [`St7789InitRunError::Invalid`] without touching GPIO or SPI if validation fails.
+    /// Aborts immediately on any mid-sequence failure so `NORON`/`DISPON` are not sent.
+    pub fn init_with_sequence(
+        &mut self,
+        delay: &mut impl DelayNs,
+        seq: &St7789InitSequence,
+    ) -> Result<(), St7789InitRunError<SPI::Error, PinErr>> {
+        seq.validate().map_err(St7789InitRunError::Invalid)?;
+        self.run_init_sequence(delay, seq)
+            .map_err(St7789InitRunError::Hal)
+    }
+
+    fn run_init_sequence(
+        &mut self,
+        delay: &mut impl DelayNs,
+        seq: &St7789InitSequence,
+    ) -> Result<(), HalError<SPI::Error, PinErr>> {
         self.rst.set_low().map_err(HalError::Pin)?;
-        delay.delay_ms(10);
+        delay.delay_ms(seq.reset_low_ms);
         self.rst.set_high().map_err(HalError::Pin)?;
-        delay.delay_ms(120);
+        delay.delay_ms(seq.reset_high_ms);
 
         self.write_cmd(0x01, &[])?; // SWRESET
-        delay.delay_ms(150);
+        delay.delay_ms(seq.swreset_delay_ms);
         self.write_cmd(0x11, &[])?; // SLPOUT
-        delay.delay_ms(120);
+        delay.delay_ms(seq.slpout_delay_ms);
         self.write_cmd(0x3A, &[0x55])?; // COLMOD: 16bpp RGB565
         self.write_cmd(0x36, &[self.config.madctl])?; // MADCTL
         self.write_cmd(
@@ -394,10 +541,16 @@ where
             },
             &[],
         )?;
+        for entry in seq.vendor_cmds {
+            self.write_cmd(entry.cmd, entry.data)?;
+            if entry.delay_ms > 0 {
+                delay.delay_ms(entry.delay_ms);
+            }
+        }
         self.write_cmd(0x13, &[])?; // NORON
-        delay.delay_ms(10);
+        delay.delay_ms(seq.noron_delay_ms);
         self.write_cmd(0x29, &[])?; // DISPON
-        delay.delay_ms(20);
+        delay.delay_ms(seq.dispon_delay_ms);
         Ok(())
     }
 
@@ -839,15 +992,35 @@ where
     DC: OutputPin<Error = PinErr>,
     RST: OutputPin<Error = PinErr>,
 {
+    /// Resets and initializes the DMA ST7789 using [`St7789InitSequence::DEFAULT_CATCAT`].
     pub fn init(&mut self, delay: &mut impl DelayNs) -> Result<(), HalError<DMA::Error, PinErr>> {
+        self.run_init_sequence(delay, &St7789InitSequence::DEFAULT_CATCAT)
+    }
+
+    /// Validates and executes a panel-specific initialization sequence over DMA SPI.
+    pub fn init_with_sequence(
+        &mut self,
+        delay: &mut impl DelayNs,
+        seq: &St7789InitSequence,
+    ) -> Result<(), St7789InitRunError<DMA::Error, PinErr>> {
+        seq.validate().map_err(St7789InitRunError::Invalid)?;
+        self.run_init_sequence(delay, seq)
+            .map_err(St7789InitRunError::Hal)
+    }
+
+    fn run_init_sequence(
+        &mut self,
+        delay: &mut impl DelayNs,
+        seq: &St7789InitSequence,
+    ) -> Result<(), HalError<DMA::Error, PinErr>> {
         self.rst.set_low().map_err(HalError::Pin)?;
-        delay.delay_ms(10);
+        delay.delay_ms(seq.reset_low_ms);
         self.rst.set_high().map_err(HalError::Pin)?;
-        delay.delay_ms(120);
+        delay.delay_ms(seq.reset_high_ms);
         self.write_cmd(0x01, &[])?;
-        delay.delay_ms(150);
+        delay.delay_ms(seq.swreset_delay_ms);
         self.write_cmd(0x11, &[])?;
-        delay.delay_ms(120);
+        delay.delay_ms(seq.slpout_delay_ms);
         self.write_cmd(0x3A, &[0x55])?;
         self.write_cmd(0x36, &[self.config.madctl])?;
         self.write_cmd(
@@ -858,10 +1031,16 @@ where
             },
             &[],
         )?;
+        for entry in seq.vendor_cmds {
+            self.write_cmd(entry.cmd, entry.data)?;
+            if entry.delay_ms > 0 {
+                delay.delay_ms(entry.delay_ms);
+            }
+        }
         self.write_cmd(0x13, &[])?;
-        delay.delay_ms(10);
+        delay.delay_ms(seq.noron_delay_ms);
         self.write_cmd(0x29, &[])?;
-        delay.delay_ms(20);
+        delay.delay_ms(seq.dispon_delay_ms);
         Ok(())
     }
 
@@ -1888,3 +2067,321 @@ impl fmt::Display for KeypadPinError {
 }
 
 impl core::error::Error for KeypadPinError {}
+
+#[cfg(test)]
+mod st7789_init_tests {
+    use super::*;
+    use core::cell::{Cell, RefCell};
+    use embedded_hal::spi::{ErrorType as SpiErrorType, Operation};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Event {
+        RstLow,
+        RstHigh,
+        Cmd(u8),
+        DataByte(u8),
+        DelayMs(u32),
+    }
+
+    struct EventLog {
+        items: [Option<Event>; 32],
+        len: usize,
+    }
+
+    impl EventLog {
+        const fn new() -> Self {
+            Self {
+                items: [None; 32],
+                len: 0,
+            }
+        }
+
+        fn push(&mut self, ev: Event) {
+            self.items[self.len] = Some(ev);
+            self.len += 1;
+        }
+
+        fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        fn contains(&self, target: Event) -> bool {
+            let mut i = 0;
+            while i < self.len {
+                if self.items[i] == Some(target) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+
+        fn get(&self, idx: usize) -> Option<Event> {
+            if idx < self.len {
+                self.items[idx]
+            } else {
+                None
+            }
+        }
+
+        fn last(&self) -> Option<Event> {
+            if self.len > 0 {
+                self.items[self.len - 1]
+            } else {
+                None
+            }
+        }
+
+        fn as_slice(&self) -> &[Option<Event>] {
+            &self.items[..self.len]
+        }
+    }
+
+    struct MockSpi<'a> {
+        dc_high: &'a Cell<bool>,
+        events: &'a RefCell<EventLog>,
+        fail_on_cmd: Option<u8>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct MockBusErr;
+
+    impl fmt::Display for MockBusErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("mock bus error")
+        }
+    }
+
+    impl core::error::Error for MockBusErr {}
+
+    impl embedded_hal::spi::Error for MockBusErr {
+        fn kind(&self) -> embedded_hal::spi::ErrorKind {
+            embedded_hal::spi::ErrorKind::Other
+        }
+    }
+
+    impl SpiErrorType for MockSpi<'_> {
+        type Error = MockBusErr;
+    }
+
+    impl SpiDevice<u8> for MockSpi<'_> {
+        fn transaction(&mut self, operations: &mut [Operation<'_, u8>]) -> Result<(), Self::Error> {
+            let mut log = self.events.borrow_mut();
+            for op in operations {
+                if let Operation::Write(bytes) = op {
+                    if !self.dc_high.get() && bytes.len() == 1 {
+                        let cmd = bytes[0];
+                        log.push(Event::Cmd(cmd));
+                        if self.fail_on_cmd == Some(cmd) {
+                            return Err(MockBusErr);
+                        }
+                    } else {
+                        for &b in *bytes {
+                            log.push(Event::DataByte(b));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct MockDc<'a> {
+        high: &'a Cell<bool>,
+    }
+
+    impl PinErrorType for MockDc<'_> {
+        type Error = Infallible;
+    }
+
+    impl OutputPin for MockDc<'_> {
+        fn set_low(&mut self) -> Result<(), Self::Error> {
+            self.high.set(false);
+            Ok(())
+        }
+
+        fn set_high(&mut self) -> Result<(), Self::Error> {
+            self.high.set(true);
+            Ok(())
+        }
+    }
+
+    struct MockRst<'a> {
+        events: &'a RefCell<EventLog>,
+    }
+
+    impl PinErrorType for MockRst<'_> {
+        type Error = Infallible;
+    }
+
+    impl OutputPin for MockRst<'_> {
+        fn set_low(&mut self) -> Result<(), Self::Error> {
+            self.events.borrow_mut().push(Event::RstLow);
+            Ok(())
+        }
+
+        fn set_high(&mut self) -> Result<(), Self::Error> {
+            self.events.borrow_mut().push(Event::RstHigh);
+            Ok(())
+        }
+    }
+
+    struct MockDelay<'a> {
+        events: &'a RefCell<EventLog>,
+    }
+
+    impl DelayNs for MockDelay<'_> {
+        fn delay_ns(&mut self, ns: u32) {
+            self.events.borrow_mut().push(Event::DelayMs(ns / 1_000_000));
+        }
+
+        fn delay_ms(&mut self, ms: u32) {
+            self.events.borrow_mut().push(Event::DelayMs(ms));
+        }
+    }
+
+    #[test]
+    fn default_catcat_preserves_existing_timing() {
+        let dc_high = Cell::new(false);
+        let events = RefCell::new(EventLog::new());
+        let spi = MockSpi {
+            dc_high: &dc_high,
+            events: &events,
+            fail_on_cmd: None,
+        };
+        let dc = MockDc { high: &dc_high };
+        let rst = MockRst { events: &events };
+        let mut delay = MockDelay { events: &events };
+        let mut disp = St7789::new(spi, dc, rst, St7789Config::catcat_284x240());
+        disp.init(&mut delay).unwrap();
+        let expected = [
+            Some(Event::RstLow),
+            Some(Event::DelayMs(10)),
+            Some(Event::RstHigh),
+            Some(Event::DelayMs(120)),
+            Some(Event::Cmd(0x01)),
+            Some(Event::DelayMs(150)),
+            Some(Event::Cmd(0x11)),
+            Some(Event::DelayMs(120)),
+            Some(Event::Cmd(0x3A)),
+            Some(Event::DataByte(0x55)),
+            Some(Event::Cmd(0x36)),
+            Some(Event::DataByte(0x60)),
+            Some(Event::Cmd(0x21)),
+            Some(Event::Cmd(0x13)),
+            Some(Event::DelayMs(10)),
+            Some(Event::Cmd(0x29)),
+            Some(Event::DelayMs(20)),
+        ];
+        assert_eq!(events.borrow().as_slice(), &expected);
+    }
+
+    #[test]
+    fn compares_two_panel_modules_with_vendor_overrides() {
+        static PANEL_B_CMDS: [St7789InitCmd; 2] = [
+            St7789InitCmd {
+                cmd: 0xB2,
+                data: &[0x0C, 0x0C, 0x00, 0x33, 0x33],
+                delay_ms: 5,
+            },
+            St7789InitCmd {
+                cmd: 0xB7,
+                data: &[0x35],
+                delay_ms: 0,
+            },
+        ];
+        const PANEL_B_SEQ: St7789InitSequence = St7789InitSequence {
+            reset_low_ms: 20,
+            reset_high_ms: 140,
+            swreset_delay_ms: 160,
+            slpout_delay_ms: 130,
+            noron_delay_ms: 15,
+            dispon_delay_ms: 25,
+            vendor_cmds: &PANEL_B_CMDS,
+        };
+
+        let dc_high = Cell::new(false);
+        let events = RefCell::new(EventLog::new());
+        let spi = MockSpi {
+            dc_high: &dc_high,
+            events: &events,
+            fail_on_cmd: None,
+        };
+        let dc = MockDc { high: &dc_high };
+        let rst = MockRst { events: &events };
+        let mut delay = MockDelay { events: &events };
+        let mut disp = St7789::new(spi, dc, rst, St7789Config::square_240x240());
+        disp.init_with_sequence(&mut delay, &PANEL_B_SEQ).unwrap();
+
+        let log = events.borrow();
+        assert!(log.contains(Event::Cmd(0xB2)));
+        assert!(log.contains(Event::Cmd(0xB7)));
+        assert_eq!(log.get(1), Some(Event::DelayMs(20)));
+        assert_eq!(log.get(3), Some(Event::DelayMs(140)));
+        assert_eq!(log.get(5), Some(Event::DelayMs(160)));
+        assert_eq!(log.get(7), Some(Event::DelayMs(130)));
+        assert_eq!(log.last(), Some(Event::DelayMs(25)));
+    }
+
+    #[test]
+    fn rejects_invalid_vendor_sequence_without_sending() {
+        static BAD_RESERVED: [St7789InitCmd; 1] = [St7789InitCmd {
+            cmd: 0x29,
+            data: &[],
+            delay_ms: 0,
+        }];
+        const BAD_SEQ: St7789InitSequence = St7789InitSequence {
+            vendor_cmds: &BAD_RESERVED,
+            ..St7789InitSequence::DEFAULT_CATCAT
+        };
+
+        let dc_high = Cell::new(false);
+        let events = RefCell::new(EventLog::new());
+        let spi = MockSpi {
+            dc_high: &dc_high,
+            events: &events,
+            fail_on_cmd: None,
+        };
+        let dc = MockDc { high: &dc_high };
+        let rst = MockRst { events: &events };
+        let mut delay = MockDelay { events: &events };
+        let mut disp = St7789::new(spi, dc, rst, St7789Config::catcat_284x240());
+        let err = disp.init_with_sequence(&mut delay, &BAD_SEQ).unwrap_err();
+        assert_eq!(
+            err,
+            St7789InitRunError::Invalid(St7789InitError::ReservedCommand(0x29))
+        );
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn aborts_mid_sequence_without_sending_dispon() {
+        static VENDOR: [St7789InitCmd; 1] = [St7789InitCmd {
+            cmd: 0xB7,
+            data: &[0x35],
+            delay_ms: 0,
+        }];
+        const SEQ: St7789InitSequence = St7789InitSequence {
+            vendor_cmds: &VENDOR,
+            ..St7789InitSequence::DEFAULT_CATCAT
+        };
+
+        let dc_high = Cell::new(false);
+        let events = RefCell::new(EventLog::new());
+        let spi = MockSpi {
+            dc_high: &dc_high,
+            events: &events,
+            fail_on_cmd: Some(0xB7),
+        };
+        let dc = MockDc { high: &dc_high };
+        let rst = MockRst { events: &events };
+        let mut delay = MockDelay { events: &events };
+        let mut disp = St7789::new(spi, dc, rst, St7789Config::catcat_284x240());
+        let err = disp.init_with_sequence(&mut delay, &SEQ).unwrap_err();
+        assert_eq!(err, St7789InitRunError::Hal(HalError::Bus(MockBusErr)));
+        let log = events.borrow();
+        assert!(log.contains(Event::Cmd(0xB7)));
+        assert!(!log.contains(Event::Cmd(0x13)));
+        assert!(!log.contains(Event::Cmd(0x29)));
+    }
+}
