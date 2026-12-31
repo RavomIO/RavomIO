@@ -243,3 +243,6 @@ mod tests {
         assert_eq!(rect.bar_damage(252, u32::MAX), None);
     }
 }
+
+pub mod refresh;
+pub use refresh::{FrameRefresh, RefreshRequest};
