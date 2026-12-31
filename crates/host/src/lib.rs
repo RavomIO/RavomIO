@@ -117,15 +117,65 @@ impl OsFramebuffer {
         (off_x, off_y, scale)
     }
 
-    /// Maps window physical cursor coordinates `(wx, wy)` to virtual panel coordinates.
+    /// Maps window physical cursor coordinates `(wx, wy)` to virtual panel coordinates,
+    /// clamping coordinates outside the panel viewport to the nearest edge.
+    ///
+    /// Use [`pick_panel_pixel`](Self::pick_panel_pixel) when border/letterbox clicks must be ignored.
     pub fn map_window_point(&self, wx: f64, wy: f64, win_w: u32, win_h: u32) -> (i32, i32) {
         let (off_x, off_y, scale) = self.viewport_in_window(win_w, win_h);
         let s = scale.max(1) as i32;
-        let px = ((wx as i32) - off_x).div_euclid(s).clamp(0, self.width - 1);
-        let py = ((wy as i32) - off_y)
-            .div_euclid(s)
-            .clamp(0, self.height - 1);
+        let wx_i = wx.floor() as i32;
+        let wy_i = wy.floor() as i32;
+        let px = (wx_i - off_x).div_euclid(s).clamp(0, self.width - 1);
+        let py = (wy_i - off_y).div_euclid(s).clamp(0, self.height - 1);
         (px, py)
+    }
+
+    /// Maps window physical cursor coordinates `(wx, wy)` to virtual panel logical coordinates,
+    /// returning `None` when the cursor is in the letterbox/bezel area outside the panel.
+    pub fn pick_panel_pixel(
+        &self,
+        wx: f64,
+        wy: f64,
+        win_w: u32,
+        win_h: u32,
+    ) -> Option<(i32, i32)> {
+        if win_w == 0 || win_h == 0 || !wx.is_finite() || !wy.is_finite() {
+            return None;
+        }
+        if wx < 0.0 || wy < 0.0 || wx >= win_w as f64 || wy >= win_h as f64 {
+            return None;
+        }
+        let (off_x, off_y, scale) = self.viewport_in_window(win_w, win_h);
+        let s = scale.max(1) as i32;
+        let wx_i = wx.floor() as i32;
+        let wy_i = wy.floor() as i32;
+        let px = (wx_i - off_x).div_euclid(s);
+        let py = (wy_i - off_y).div_euclid(s);
+        if (0..self.width).contains(&px) && (0..self.height).contains(&py) {
+            Some((px, py))
+        } else {
+            None
+        }
+    }
+
+    /// Maps a virtual panel logical pixel `(px, py)` back to the center of its scaled cell
+    /// in window physical coordinates. Returns `None` if `(px, py)` is outside the panel.
+    pub fn panel_to_window_point(
+        &self,
+        px: i32,
+        py: i32,
+        win_w: u32,
+        win_h: u32,
+    ) -> Option<(f64, f64)> {
+        if !(0..self.width).contains(&px) || !(0..self.height).contains(&py) {
+            return None;
+        }
+        let (off_x, off_y, scale) = self.viewport_in_window(win_w, win_h);
+        let s = scale.max(1) as f64;
+        let wx = off_x as f64 + (px as f64 + 0.5) * s;
+        let wy = off_y as f64 + (py as f64 + 0.5) * s;
+        Some((wx, wy))
     }
 
     /// Blits the virtual panel centered and crisp nearest-neighbor upscaled into a `softbuffer`
@@ -479,6 +529,7 @@ where
         window: Option<Rc<Window>>,
         surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
         cursor_pos: (f64, f64),
+        pointer_active: bool,
         win_size: (u32, u32),
         show_dirty_overlay: bool,
     }
@@ -601,15 +652,16 @@ where
                 }
                 WindowEvent::CursorMoved { position, .. } => {
                     self.cursor_pos = (position.x, position.y);
-                    let (px, py) = self.pal.framebuffer().map_window_point(
+                    if let Some((px, py)) = self.pal.framebuffer().pick_panel_pixel(
                         position.x,
                         position.y,
                         self.win_size.0,
                         self.win_size.1,
-                    );
-                    self.pal.push_event(PalEvent::PointerMove { x: px, y: py });
-                    if let Some(w) = self.window.as_ref() {
-                        w.request_redraw();
+                    ) {
+                        self.pal.push_event(PalEvent::PointerMove { x: px, y: py });
+                        if let Some(w) = self.window.as_ref() {
+                            w.request_redraw();
+                        }
                     }
                 }
                 WindowEvent::MouseInput {
@@ -617,19 +669,39 @@ where
                     button: MouseButton::Left,
                     ..
                 } => {
-                    let (px, py) = self.pal.framebuffer().map_window_point(
+                    let picked = self.pal.framebuffer().pick_panel_pixel(
                         self.cursor_pos.0,
                         self.cursor_pos.1,
                         self.win_size.0,
                         self.win_size.1,
                     );
                     let ev = match state {
-                        ElementState::Pressed => PalEvent::PointerDown { x: px, y: py },
-                        ElementState::Released => PalEvent::PointerUp { x: px, y: py },
+                        ElementState::Pressed => picked.map(|(px, py)| {
+                            self.pointer_active = true;
+                            PalEvent::PointerDown { x: px, y: py }
+                        }),
+                        ElementState::Released => {
+                            if self.pointer_active {
+                                self.pointer_active = false;
+                                let (px, py) = picked.unwrap_or_else(|| {
+                                    self.pal.framebuffer().map_window_point(
+                                        self.cursor_pos.0,
+                                        self.cursor_pos.1,
+                                        self.win_size.0,
+                                        self.win_size.1,
+                                    )
+                                });
+                                Some(PalEvent::PointerUp { x: px, y: py })
+                            } else {
+                                None
+                            }
+                        }
                     };
-                    self.pal.push_event(ev);
-                    if let Some(w) = self.window.as_ref() {
-                        w.request_redraw();
+                    if let Some(ev) = ev {
+                        self.pal.push_event(ev);
+                        if let Some(w) = self.window.as_ref() {
+                            w.request_redraw();
+                        }
                     }
                 }
                 WindowEvent::KeyboardInput { event, .. }
@@ -683,6 +755,7 @@ where
         window: None,
         surface: None,
         cursor_pos: (0.0, 0.0),
+        pointer_active: false,
         win_size: (720, 520),
         show_dirty_overlay,
     };
@@ -763,4 +836,72 @@ fn adler32(data: &[u8]) -> u32 {
         b = (b + a) % 65_521;
     }
     (b << 16) | a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewport_and_corners_round_trip_1x_and_scaled() {
+        let fb = OsFramebuffer::new(128, 64);
+        for (win_w, win_h, expected_scale) in [(128, 64, 1), (300, 200, 2), (512, 256, 4)] {
+            let (off_x, off_y, scale) = fb.viewport_in_window(win_w, win_h);
+            assert_eq!(scale, expected_scale);
+            assert!(off_x >= 0 && off_y >= 0);
+
+            for (px, py) in [(0, 0), (127, 0), (0, 63), (127, 63)] {
+                let (wx, wy) = fb.panel_to_window_point(px, py, win_w, win_h).unwrap();
+                assert_eq!(fb.pick_panel_pixel(wx, wy, win_w, win_h), Some((px, py)));
+            }
+            assert_eq!(fb.panel_to_window_point(-1, 0, win_w, win_h), None);
+            assert_eq!(fb.panel_to_window_point(128, 63, win_w, win_h), None);
+        }
+    }
+
+    #[test]
+    fn pick_panel_pixel_ignores_letterbox_and_fractional_edges() {
+        let fb = OsFramebuffer::new(100, 50);
+        let (win_w, win_h) = (260, 140);
+        let (off_x, off_y, scale) = fb.viewport_in_window(win_w, win_h);
+        assert_eq!((off_x, off_y, scale), (30, 20, 2));
+
+        // Letterbox / bezel margins are ignored.
+        assert_eq!(fb.pick_panel_pixel(29.9, 20.0, win_w, win_h), None);
+        assert_eq!(fb.pick_panel_pixel(30.0, 19.9, win_w, win_h), None);
+        assert_eq!(fb.pick_panel_pixel(230.0, 20.0, win_w, win_h), None);
+        assert_eq!(fb.pick_panel_pixel(30.0, 120.0, win_w, win_h), None);
+        assert_eq!(fb.pick_panel_pixel(-0.2, 20.0, win_w, win_h), None);
+        assert_eq!(fb.pick_panel_pixel(f64::NAN, 20.0, win_w, win_h), None);
+
+        // Fractional DPI coordinates inside the panel map precisely with floor().
+        assert_eq!(fb.pick_panel_pixel(30.0, 20.0, win_w, win_h), Some((0, 0)));
+        assert_eq!(fb.pick_panel_pixel(31.9, 21.9, win_w, win_h), Some((0, 0)));
+        assert_eq!(fb.pick_panel_pixel(32.0, 22.0, win_w, win_h), Some((1, 1)));
+        assert_eq!(
+            fb.pick_panel_pixel(229.99, 119.99, win_w, win_h),
+            Some((99, 49))
+        );
+
+        // Clamped helper stays backwards compatible for border release fallback.
+        assert_eq!(fb.map_window_point(-0.2, -0.2, win_w, win_h), (0, 0));
+        assert_eq!(fb.map_window_point(259.0, 139.0, win_w, win_h), (99, 49));
+    }
+
+    #[test]
+    fn shrunk_window_keeps_1x_scale_and_valid_window_bounds() {
+        let fb = OsFramebuffer::new(128, 64);
+        let (off_x, off_y, scale) = fb.viewport_in_window(80, 40);
+        assert_eq!(scale, 1);
+        assert!(off_x < 0 && off_y < 0);
+
+        // Window origin maps to the centered cropped panel pixel.
+        assert_eq!(
+            fb.pick_panel_pixel(0.0, 0.0, 80, 40),
+            Some((-off_x, -off_y))
+        );
+        // Out-of-window coordinates are rejected even if inside panel bounds.
+        assert_eq!(fb.pick_panel_pixel(-1.0, 0.0, 80, 40), None);
+        assert_eq!(fb.pick_panel_pixel(80.0, 0.0, 80, 40), None);
+    }
 }
