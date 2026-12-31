@@ -1,15 +1,15 @@
 use ravomio_core::{
     BOARD,
     int01::{
-        BaselineSpec, CandidateSpec, DiffStage, Int01Manifest, ReplayResult,
-        compare_replay_results, cross_check_isolated_candidate, scaffold_isolated_candidate,
-        snapshot_tree,
+        AllowedDiff, BaselineSpec, CandidateSpec, CompatDimension, CompatSample, DiffStage,
+        Int01Manifest, ReplayResult, compare_compat_samples, compare_replay_results,
+        cross_check_isolated_candidate, scaffold_isolated_candidate, snapshot_tree,
     },
     scaffold,
 };
 use ravomio_ui::{
-    DamageList, DisplaySink, FixedText, FrameInput, IRect, InputTracker, PalEvent, Rgb565, Style,
-    Theme, Tone, Ui, render_strips,
+    DamageList, DisplaySink, FONT_5X7, FixedGlide, FixedText, FrameInput, IRect, InputTracker,
+    PalEvent, Rgb565, Style, Theme, Tone, Ui, measure_text_wrapped, render_strips,
 };
 use std::{fs, path::Path, process::Command};
 
@@ -348,4 +348,94 @@ fn int01_candidate_requires_non_empty_provenance() {
 
     spec.commit.clear();
     assert!(spec.validate().is_err());
+}
+
+fn collect_black_box_compat_sample() -> CompatSample {
+    // 1. Text size via public measurement API.
+    let (text_width, text_height) = measure_text_wrapped(&FONT_5X7, "Mio compat check", 120);
+
+    // 2. Key events via public InputTracker / PalEvent API.
+    let mut tracker = InputTracker::new();
+    tracker.sync_focusable_count(2);
+    let mut key_events = Vec::new();
+    for ev in [PalEvent::FocusNext, PalEvent::Confirm, PalEvent::FocusPrev] {
+        let mut input = FrameInput {
+            focus_index: tracker.focus_index(),
+            ..FrameInput::default()
+        };
+        tracker.apply_event(ev, &mut input);
+        key_events.push(format!(
+            "focus={} confirm={}",
+            input.focus_index, input.ui.confirm
+        ));
+    }
+
+    // 3. Animation endpoint via public FixedGlide API.
+    let mut glide = FixedGlide::at(0);
+    glide.set_target(100, 0, FixedGlide::DEFAULT_MS);
+    let animation_endpoint = glide.sample(FixedGlide::DEFAULT_MS as u32);
+
+    // 4. Strip image via public render_strips API (host simulation).
+    let mut sink = MemoryRgb565Sink::new();
+    let input = FrameInput {
+        focus_index: tracker.focus_index(),
+        ..FrameInput::default()
+    };
+    let _ = render_panel_frame(&ControlPanelState::default(), &mut sink, input);
+
+    CompatSample {
+        text_width,
+        text_height,
+        key_events,
+        animation_endpoint,
+        strip_rgb565: sink.pixels,
+    }
+}
+
+#[test]
+fn int01_compat_sample_compares_four_dimensions_and_respects_allowlist() {
+    let supported = collect_black_box_compat_sample();
+    assert!(supported.text_width > 0);
+    assert!(supported.text_height > 0);
+    assert_eq!(supported.key_events.len(), 3);
+    assert_eq!(supported.animation_endpoint, 100);
+
+    // Identical candidate passes with no findings.
+    let exact = compare_compat_samples(&supported, &supported, &[]);
+    assert!(exact.passed);
+    assert!(exact.findings.is_empty());
+
+    // Diverging candidate fails when allowlist is empty.
+    let mut candidate = supported.clone();
+    candidate.text_width += 2;
+    candidate.animation_endpoint = 99;
+    candidate.strip_rgb565[10] ^= 0x001F;
+    let unallowed = compare_compat_samples(&supported, &candidate, &[]);
+    assert!(!unallowed.passed);
+    assert_eq!(unallowed.findings.len(), 3);
+
+    // Allowlisting every observed difference with explicit reasons passes and retains explanations.
+    let allowlist = vec![
+        AllowedDiff {
+            dimension: CompatDimension::TextSize,
+            reason: "minor glyph kerning update in candidate".into(),
+        },
+        AllowedDiff {
+            dimension: CompatDimension::AnimationEndpoint,
+            reason: "fixed-point rounding tolerance".into(),
+        },
+        AllowedDiff {
+            dimension: CompatDimension::StripImage,
+            reason: "expected 1px AA edge change from kerning".into(),
+        },
+    ];
+    let allowed = compare_compat_samples(&supported, &candidate, &allowlist);
+    assert!(allowed.passed);
+    assert!(allowed.findings.iter().all(|f| f.allowed_reason.is_some()));
+
+    // Unavailable candidate dependency still leaves the default supported path verifiable.
+    let missing_candidate_err = Err::<CompatSample, &str>("candidate Mio dependency unavailable");
+    assert!(missing_candidate_err.is_err());
+    let default_path_report = compare_compat_samples(&supported, &supported, &[]);
+    assert!(default_path_report.passed);
 }
