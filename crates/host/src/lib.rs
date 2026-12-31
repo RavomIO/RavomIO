@@ -804,3 +804,5 @@ pub mod a11y_diff;
 pub mod test_env;
 
 pub mod frame_budget;
+
+pub mod frame_debugger;
