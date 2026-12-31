@@ -51,6 +51,7 @@ pub mod spi_arbiter;
 pub mod panel_sleep;
 pub mod time;
 pub mod epd;
+pub mod epd_refresh_policy;
 
 pub mod isr_queue;
 pub mod runtime;
