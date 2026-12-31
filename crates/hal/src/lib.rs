@@ -1906,3 +1906,5 @@ pub mod flush_wait;
 pub mod pm;
 
 pub mod retention;
+
+pub mod stack_hwm;
