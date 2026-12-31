@@ -19,6 +19,7 @@
 
 #![no_std]
 
+pub mod dma_bounce;
 pub mod runtime;
 
 use core::convert::Infallible;
