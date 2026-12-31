@@ -457,6 +457,87 @@ impl WindowContext<'_> {
     }
 }
 
+/// Coalesces hover redraw requests to the host display beat while keeping active drags
+/// and button/key edges immediate.
+///
+/// Input events are still pushed to [`OsPal`] in exact arrival order; this type only
+/// gates whether a `request_redraw` should be issued right away.
+#[derive(Debug, Clone)]
+pub struct RedrawCoalescer {
+    frame_interval_ms: u64,
+    pointer_down: bool,
+    hover_dirty: bool,
+    last_draw_ms: Option<u64>,
+}
+
+impl RedrawCoalescer {
+    /// Creates a coalescer paced to `frame_interval`.
+    pub fn new(frame_interval: Duration) -> Self {
+        Self {
+            frame_interval_ms: frame_interval.as_millis() as u64,
+            pointer_down: false,
+            hover_dirty: false,
+            last_draw_ms: None,
+        }
+    }
+
+    /// Returns whether a pointer move at `now_ms` should request an immediate redraw.
+    ///
+    /// Active drags (`pointer_down == true`) always return `true`. Pure hover moves are
+    /// coalesced so at most one redraw is requested per `frame_interval_ms`.
+    pub fn on_pointer_move(&mut self, now_ms: u64) -> bool {
+        if self.pointer_down {
+            return true;
+        }
+        self.hover_dirty = true;
+        self.due(now_ms)
+    }
+
+    /// Marks the primary pointer button as pressed and requests an immediate redraw.
+    pub fn on_pointer_down(&mut self) -> bool {
+        self.pointer_down = true;
+        self.hover_dirty = false;
+        true
+    }
+
+    /// Marks the primary pointer button as released and requests an immediate redraw.
+    pub fn on_pointer_up(&mut self) -> bool {
+        self.pointer_down = false;
+        self.hover_dirty = false;
+        true
+    }
+
+    /// Returns whether a pending coalesced hover redraw is due at the display tick `now_ms`.
+    pub fn on_tick(&mut self, now_ms: u64) -> bool {
+        self.hover_dirty && self.due(now_ms)
+    }
+
+    /// Records that a frame was rendered and presented at `now_ms`.
+    pub fn on_redraw_presented(&mut self, now_ms: u64) {
+        self.hover_dirty = false;
+        self.last_draw_ms = Some(now_ms);
+    }
+
+    /// Whether a hover redraw is currently pending.
+    #[inline]
+    pub const fn hover_dirty(&self) -> bool {
+        self.hover_dirty
+    }
+
+    /// Whether the primary pointer button is currently held down.
+    #[inline]
+    pub const fn is_pointer_down(&self) -> bool {
+        self.pointer_down
+    }
+
+    fn due(&self, now_ms: u64) -> bool {
+        match self.last_draw_ms {
+            None => true,
+            Some(last) => now_ms.saturating_sub(last) >= self.frame_interval_ms,
+        }
+    }
+}
+
 /// Opens a native OS window (`winit` + `softbuffer`) and drives `on_frame` on every tick/event.
 ///
 /// `on_key` receives printable character shortcuts (such as `'1'`, `'2'`, `'3'`, `'d'`) before
@@ -481,6 +562,8 @@ where
         cursor_pos: (f64, f64),
         win_size: (u32, u32),
         show_dirty_overlay: bool,
+        coalescer: RedrawCoalescer,
+        start_instant: Instant,
     }
 
     impl<F, K> App<'_, F, K>
@@ -520,6 +603,8 @@ where
             if should_exit {
                 event_loop.exit();
             }
+            self.coalescer
+                .on_redraw_presented(self.start_instant.elapsed().as_millis() as u64);
         }
     }
 
@@ -608,7 +693,10 @@ where
                         self.win_size.1,
                     );
                     self.pal.push_event(PalEvent::PointerMove { x: px, y: py });
-                    if let Some(w) = self.window.as_ref() {
+                    let now_ms = self.start_instant.elapsed().as_millis() as u64;
+                    if self.coalescer.on_pointer_move(now_ms)
+                        && let Some(w) = self.window.as_ref()
+                    {
                         w.request_redraw();
                     }
                 }
@@ -623,12 +711,18 @@ where
                         self.win_size.0,
                         self.win_size.1,
                     );
-                    let ev = match state {
-                        ElementState::Pressed => PalEvent::PointerDown { x: px, y: py },
-                        ElementState::Released => PalEvent::PointerUp { x: px, y: py },
+                    let (ev, redraw) = match state {
+                        ElementState::Pressed => (
+                            PalEvent::PointerDown { x: px, y: py },
+                            self.coalescer.on_pointer_down(),
+                        ),
+                        ElementState::Released => (
+                            PalEvent::PointerUp { x: px, y: py },
+                            self.coalescer.on_pointer_up(),
+                        ),
                     };
                     self.pal.push_event(ev);
-                    if let Some(w) = self.window.as_ref() {
+                    if redraw && let Some(w) = self.window.as_ref() {
                         w.request_redraw();
                     }
                 }
@@ -675,6 +769,7 @@ where
 
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     let show_dirty_overlay = config.show_dirty_overlay;
+    let coalescer = RedrawCoalescer::new(config.frame_interval);
     let mut app = App {
         config,
         pal: &mut pal,
@@ -685,6 +780,8 @@ where
         cursor_pos: (0.0, 0.0),
         win_size: (720, 520),
         show_dirty_overlay,
+        coalescer,
+        start_instant: Instant::now(),
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
@@ -763,4 +860,95 @@ fn adler32(data: &[u8]) -> u32 {
         b = (b + a) % 65_521;
     }
     (b << 16) | a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_stream_1000hz_coalesces_to_60hz() {
+        let mut pal = OsPal::new_virtual(320, 240, 0);
+        let mut coalescer = RedrawCoalescer::new(Duration::from_millis(16));
+        let mut draws = 0u32;
+
+        for t in 0u64..1000 {
+            pal.set_virtual_ms(t as u32);
+            let x = (t % 320) as i32;
+            let y = ((t * 3) % 240) as i32;
+            pal.push_event(PalEvent::PointerMove { x, y });
+            if coalescer.on_pointer_move(t) {
+                draws += 1;
+                coalescer.on_redraw_presented(t);
+            }
+        }
+
+        // All 1000 events remain queued in arrival order.
+        let mut count = 0usize;
+        while let Some(ev) = pal.poll_event().unwrap() {
+            assert!(matches!(ev, PalEvent::PointerMove { .. }));
+            count += 1;
+        }
+        assert_eq!(count, 1000);
+        // 1000 ms / 16 ms = 62.5 => 63 draws instead of 1000.
+        assert_eq!(draws, 63);
+    }
+
+    #[test]
+    fn drag_and_release_keep_immediate_feedback_and_edges() {
+        let mut pal = OsPal::new_virtual(320, 240, 0);
+        let mut coalescer = RedrawCoalescer::new(Duration::from_millis(16));
+
+        // Initial hover draw at t=0.
+        pal.push_event(PalEvent::PointerMove { x: 10, y: 10 });
+        assert!(coalescer.on_pointer_move(0));
+        coalescer.on_redraw_presented(0);
+
+        // Next hover at t=1 is coalesced.
+        pal.push_event(PalEvent::PointerMove { x: 11, y: 10 });
+        assert!(!coalescer.on_pointer_move(1));
+
+        // Press at t=2 requests immediate redraw (0 ms extra latency).
+        pal.push_event(PalEvent::PointerDown { x: 11, y: 10 });
+        assert!(coalescer.on_pointer_down());
+        coalescer.on_redraw_presented(2);
+
+        // Drag moves at t=3, t=4, t=5 all request immediate redraw.
+        for (dt, x) in [(3u64, 20), (4, 35), (5, 50)] {
+            pal.push_event(PalEvent::PointerMove { x, y: 10 });
+            assert!(coalescer.on_pointer_move(dt));
+            coalescer.on_redraw_presented(dt);
+        }
+
+        // Release at t=6 requests immediate redraw.
+        pal.push_event(PalEvent::PointerUp { x: 50, y: 10 });
+        assert!(coalescer.on_pointer_up());
+        coalescer.on_redraw_presented(6);
+
+        // Hover at t=7 after release is coalesced again.
+        pal.push_event(PalEvent::PointerMove { x: 51, y: 10 });
+        assert!(!coalescer.on_pointer_move(7));
+        assert!(coalescer.hover_dirty());
+        // Tick at t=22 (6 + 16) flushes pending hover.
+        assert!(coalescer.on_tick(22));
+
+        // Verify no button edges lost and final position preserved.
+        let mut events = Vec::new();
+        while let Some(ev) = pal.poll_event().unwrap() {
+            events.push(ev);
+        }
+        assert_eq!(
+            events,
+            vec![
+                PalEvent::PointerMove { x: 10, y: 10 },
+                PalEvent::PointerMove { x: 11, y: 10 },
+                PalEvent::PointerDown { x: 11, y: 10 },
+                PalEvent::PointerMove { x: 20, y: 10 },
+                PalEvent::PointerMove { x: 35, y: 10 },
+                PalEvent::PointerMove { x: 50, y: 10 },
+                PalEvent::PointerUp { x: 50, y: 10 },
+                PalEvent::PointerMove { x: 51, y: 10 },
+            ]
+        );
+    }
 }
