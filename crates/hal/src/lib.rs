@@ -50,6 +50,7 @@ pub mod vscroll;
 pub mod spi_arbiter;
 pub mod panel_sleep;
 pub mod time;
+pub mod te;
 pub mod epd;
 pub mod epd_temp_zone;
 pub mod epd_window_align;
