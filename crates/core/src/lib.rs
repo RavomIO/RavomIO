@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
+mod diagnostics;
 pub mod int01;
 
 pub const BOARD: &str = "esp32-c3-devkitm-1";
@@ -171,12 +172,18 @@ impl Project {
     pub fn load() -> Result<Self> {
         let text = fs::read_to_string("mio.toml")
             .context("Run mio from a project root containing mio.toml")?;
-        Self::from_toml_str(&text)
+        Self::from_toml_str_with_source(&text, "mio.toml")
     }
 
     pub fn from_toml_str(text: &str) -> Result<Self> {
-        let project: Self = toml::from_str(text).context("Invalid mio.toml")?;
-        project.validate()?;
+        Self::from_toml_str_with_source(text, "mio.toml")
+    }
+
+    pub fn from_toml_str_with_source(text: &str, source: &str) -> Result<Self> {
+        let project: Self = toml::from_str(text)
+            .map_err(|err| anyhow::anyhow!("{}", diagnostics::format_parse_error(text, source, &err)))
+            .context("Invalid mio.toml")?;
+        project.validate_with_source(text, source)?;
         Ok(project)
     }
 
@@ -185,6 +192,97 @@ impl Project {
         ensure!(self.monitor_baud > 0, "monitor_baud must be positive");
         if let Some(render) = &self.render {
             render.validate(BoardCapabilities::for_board(&self.board).as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn validate_with_source(&self, text: &str, source: &str) -> Result<()> {
+        if self.board != BOARD {
+            anyhow::bail!(
+                "{}",
+                diagnostics::format_validation_error(
+                    text,
+                    source,
+                    None,
+                    "board",
+                    None,
+                    format!("Only {BOARD} is supported"),
+                    &format!("将 board 改为 \"{BOARD}\""),
+                )
+            );
+        }
+        if self.monitor_baud == 0 {
+            anyhow::bail!(
+                "{}",
+                diagnostics::format_validation_error(
+                    text,
+                    source,
+                    None,
+                    "monitor_baud",
+                    None,
+                    "monitor_baud must be positive".into(),
+                    "将 monitor_baud 设置为大于 0 的波特率（例如 115200）",
+                )
+            );
+        }
+        if let Some(render) = &self.render {
+            let caps = BoardCapabilities::for_board(&self.board);
+            if let Err(err) = render.validate(caps.as_ref()) {
+                let msg = err.to_string();
+                let (field, conflict, hint) = if msg.contains("must not enable hw_2d or async_dma") {
+                    let c_key = if render.hw_2d { "hw_2d" } else { "async_dma" };
+                    (
+                        c_key,
+                        Some(("render", "tier")),
+                        "Profile A 不支持 hw_2d/async_dma；请设为 false 或切换 tier = \"accel-psram-dma\"",
+                    )
+                } else if msg.contains("requires psram_bytes == 0") {
+                    (
+                        "psram_bytes",
+                        Some(("render", "tier")),
+                        "Profile A 要求 psram_bytes = 0；请设为 0 或切换 tier = \"accel-psram-dma\"",
+                    )
+                } else if msg.contains("requires hw_2d = true and async_dma = true") {
+                    let c_key = if !render.hw_2d { "hw_2d" } else { "async_dma" };
+                    (
+                        c_key,
+                        Some(("render", "tier")),
+                        "Profile B 要求同时开启 hw_2d = true 和 async_dma = true",
+                    )
+                } else if msg.contains("strip_buffer_bytes") && msg.contains("budget exceeded") {
+                    (
+                        "strip_buffer_bytes",
+                        Some(("render", "sram_budget_bytes")),
+                        "请减小 strip_buffer_bytes 或增大预算字段",
+                    )
+                } else if msg.contains("sram_budget_bytes") {
+                    (
+                        "sram_budget_bytes",
+                        None,
+                        "请将 sram_budget_bytes 调整为板级上限以内的正整数",
+                    )
+                } else if msg.contains("psram_bytes") {
+                    (
+                        "psram_bytes",
+                        None,
+                        "请将 psram_bytes 调整为板级上限以内",
+                    )
+                } else {
+                    ("tier", None, "请检查 [render] 段配置与板级能力")
+                };
+                anyhow::bail!(
+                    "{}",
+                    diagnostics::format_validation_error(
+                        text,
+                        source,
+                        Some("render"),
+                        field,
+                        conflict,
+                        msg,
+                        hint,
+                    )
+                );
+            }
         }
         Ok(())
     }
@@ -326,6 +424,87 @@ monitor_baud = 115200
 "#;
         let project = Project::from_toml_str(toml).unwrap();
         assert!(project.render.is_none());
+    }
+
+    #[test]
+    fn diagnostics_report_typo_suggestion_with_line_col() {
+        let toml = "board = \"esp32-c3-devkitm-1\"\nmonitr_baud = 115200\n";
+        let err = Project::from_toml_str_with_source(toml, "mio.toml")
+            .err()
+            .unwrap();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mio.toml:2:1"), "expected mio.toml:2:1 in {msg}");
+        assert!(msg.contains("monitr_baud"), "expected unknown key in {msg}");
+        assert!(
+            msg.contains("你是否想写 `monitor_baud`"),
+            "expected spelling suggestion in {msg}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_distinguish_legacy_migratable_key() {
+        let toml = "board = \"esp32-c3-devkitm-1\"\nbaud_rate = 115200\n";
+        let err = Project::from_toml_str_with_source(toml, "mio.toml")
+            .err()
+            .unwrap();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mio.toml:2:1"), "expected mio.toml:2:1 in {msg}");
+        assert!(
+            msg.contains("可迁移旧字段 `baud_rate`"),
+            "expected legacy migration label in {msg}"
+        );
+        assert!(
+            msg.contains("monitor_baud"),
+            "expected migration target in {msg}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_report_duplicate_key_with_line_col() {
+        let toml = "board = \"esp32-c3-devkitm-1\"\nmonitor_baud = 115200\nmonitor_baud = 9600\n";
+        let err = Project::from_toml_str_with_source(toml, "mio.toml")
+            .err()
+            .unwrap();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mio.toml:3:1"), "expected mio.toml:3:1 in {msg}");
+        assert!(msg.contains("重复键"), "expected duplicate key label in {msg}");
+    }
+
+    #[test]
+    fn diagnostics_report_wrong_type_with_line_col() {
+        let toml = "board = \"esp32-c3-devkitm-1\"\nmonitor_baud = \"115200\"\n";
+        let err = Project::from_toml_str_with_source(toml, "mio.toml")
+            .err()
+            .unwrap();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mio.toml:2:"), "expected mio.toml:2: in {msg}");
+        assert!(
+            msg.contains("字段类型错误"),
+            "expected wrong type label in {msg}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_report_mutually_exclusive_render_fields_with_conflict_source() {
+        let toml = r#"board = "esp32-c3-devkitm-1"
+monitor_baud = 115200
+
+[render]
+tier = "low-ram-strip"
+sram_budget_bytes = 65536
+strip_buffer_bytes = 16384
+async_dma = true
+"#;
+        let err = Project::from_toml_str_with_source(toml, "mio.toml")
+            .err()
+            .unwrap();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mio.toml:8:1"), "expected async_dma loc in {msg}");
+        assert!(
+            msg.contains("冲突来源: mio.toml:5:1 (`tier`)"),
+            "expected conflict source loc in {msg}"
+        );
+        assert!(msg.contains("提示:"), "expected fix hint in {msg}");
     }
 
     #[test]
