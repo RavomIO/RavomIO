@@ -875,3 +875,5 @@ pub mod timeline;
 pub mod preview_stub;
 
 pub mod idling_resource;
+
+pub mod skip_report;
