@@ -2266,3 +2266,5 @@ pub mod boot;
 pub mod vscroll;
 
 pub mod spi_arbiter;
+
+pub mod panel_sleep;
