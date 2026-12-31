@@ -311,6 +311,168 @@ impl PwmFadeState {
             duration_ticks,
         }
     }
+
+    /// Advances internal state to timestamp `now` in logical brightness space and maps the
+    /// result to a physical PWM duty using `curve`.
+    #[inline]
+    pub fn sample_mapped(&mut self, now: u64, curve: &BacklightCurve<'_>) -> u16 {
+        curve.map_duty(self.sample(now))
+    }
+
+    /// Retargets the fade in logical brightness space and returns a [`PwmFadeCommand`] whose
+    /// `from_duty` and `to_duty` are mapped to physical PWM duties via `curve`.
+    pub fn retarget_mapped(
+        &mut self,
+        now: u64,
+        target_logical: u16,
+        duration_ticks: u64,
+        curve: &BacklightCurve<'_>,
+    ) -> PwmFadeCommand {
+        let cmd = self.retarget(now, target_logical, duration_ticks);
+        PwmFadeCommand {
+            from_duty: curve.map_duty(cmd.from_duty),
+            to_duty: curve.map_duty(cmd.to_duty),
+            duration_ticks: cmd.duration_ticks,
+        }
+    }
+}
+
+/// Board-level backlight brightness curve mapping logical brightness (`0..=max_logical`) to
+/// physical PWM duty (`0..=max_duty`).
+///
+/// Separates perceptual/logical brightness from raw PWM duty cycle so boards can supply a small
+/// monotonic lookup table (`lut`) and a minimum stable non-flickering duty (`min_duty`) for
+/// non-zero brightness levels while keeping `logical == 0` strictly at `0`.
+///
+/// This type performs pure integer mapping and does not equate PWM duty with measured luminance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacklightCurve<'a> {
+    max_logical: u16,
+    max_duty: u16,
+    min_duty: u16,
+    lut: &'a [u16],
+}
+
+impl<'a> BacklightCurve<'a> {
+    /// Creates a default linear mapping (`0..=max_logical` -> `0..=max_duty`) with no floor.
+    #[inline]
+    pub const fn linear(max_logical: u16, max_duty: u16) -> Self {
+        Self::new(max_logical, max_duty, 0)
+    }
+
+    /// Creates a linear mapping with a minimum effective physical duty for non-zero inputs.
+    #[inline]
+    pub const fn new(max_logical: u16, max_duty: u16, min_duty: u16) -> Self {
+        Self::with_lut(max_logical, max_duty, min_duty, &[])
+    }
+
+    /// Creates a mapping backed by an evenly spaced monotonic lookup table (`lut`).
+    ///
+    /// When `lut.len() >= 2`, values between table entries are linearly interpolated in integer
+    /// arithmetic. Non-zero outputs are clamped to `min_duty..=max_duty`.
+    #[inline]
+    pub const fn with_lut(max_logical: u16, max_duty: u16, min_duty: u16, lut: &'a [u16]) -> Self {
+        let clamped_min = if min_duty > max_duty {
+            max_duty
+        } else {
+            min_duty
+        };
+        Self {
+            max_logical,
+            max_duty,
+            min_duty: clamped_min,
+            lut,
+        }
+    }
+
+    /// Maximum logical brightness accepted by this curve.
+    #[inline]
+    pub const fn max_logical(&self) -> u16 {
+        self.max_logical
+    }
+
+    /// Maximum physical PWM duty produced by this curve.
+    #[inline]
+    pub const fn max_duty(&self) -> u16 {
+        self.max_duty
+    }
+
+    /// Minimum effective physical PWM duty applied to any non-zero logical brightness.
+    #[inline]
+    pub const fn min_duty(&self) -> u16 {
+        self.min_duty
+    }
+
+    /// Returns `true` if the lookup table (if any) is non-decreasing and within `0..=max_duty`.
+    pub fn is_monotonic(&self) -> bool {
+        if let Some(&first) = self.lut.first() {
+            if first > self.max_duty {
+                return false;
+            }
+            let mut prev = first;
+            for &entry in &self.lut[1..] {
+                if entry < prev || entry > self.max_duty {
+                    return false;
+                }
+                prev = entry;
+            }
+        }
+        true
+    }
+
+    /// Maps a logical brightness level in `0..=max_logical` to a physical PWM duty in
+    /// `0..=max_duty`.
+    ///
+    /// - `logical == 0` always maps to `0` (off).
+    /// - `logical >= max_logical` always maps to `max_duty`.
+    /// - Any non-zero `logical` below full scale is floored at `min_duty`.
+    pub fn map_duty(&self, logical: u16) -> u16 {
+        if logical == 0 || self.max_logical == 0 || self.max_duty == 0 {
+            return 0;
+        }
+        if logical >= self.max_logical {
+            return self.max_duty;
+        }
+
+        let raw = if self.lut.len() >= 2 {
+            let segments = (self.lut.len() - 1) as u64;
+            let num = (logical as u64) * segments;
+            let denom = self.max_logical as u64;
+            let idx = (num / denom) as usize;
+            let rem = num % denom;
+            if idx >= self.lut.len() - 1 {
+                self.lut[self.lut.len() - 1]
+            } else {
+                let a = self.lut[idx];
+                let b = self.lut[idx + 1];
+                if b >= a {
+                    a + scale_linear_u16((b - a) as u64, rem, denom)
+                } else {
+                    a - scale_linear_u16((a - b) as u64, rem, denom)
+                }
+            }
+        } else {
+            scale_linear_u16(self.max_duty as u64, logical as u64, self.max_logical as u64)
+        };
+
+        let clamped = if raw > self.max_duty {
+            self.max_duty
+        } else {
+            raw
+        };
+        if clamped < self.min_duty {
+            self.min_duty
+        } else {
+            clamped
+        }
+    }
+
+    /// Maps a logical brightness level to an Active-LOW physical PWM duty using
+    /// [`PwmFadeState::invert_duty`].
+    #[inline]
+    pub fn map_active_low_duty(&self, logical: u16) -> u16 {
+        PwmFadeState::invert_duty(self.map_duty(logical), self.max_duty)
+    }
 }
 
 #[inline]
@@ -760,5 +922,65 @@ mod tests {
             pacer.schedule(false, persist.remaining_ticks(1_570_000)),
             (FrameMode::Idle, 20_000)
         );
+    }
+
+    #[test]
+    fn backlight_curve_off_low_full_and_monotonic_lut() {
+        const GAMMA_LUT: [u16; 5] = [0, 20, 75, 160, 255];
+        let linear = BacklightCurve::linear(100, 255);
+        let calibrated = BacklightCurve::with_lut(100, 255, 16, &GAMMA_LUT);
+
+        assert!(linear.is_monotonic());
+        assert!(calibrated.is_monotonic());
+
+        // Off state always maps to 0 even when min_duty > 0.
+        assert_eq!(linear.map_duty(0), 0);
+        assert_eq!(calibrated.map_duty(0), 0);
+        assert_eq!(calibrated.map_active_low_duty(0), 255);
+
+        // Very low non-zero brightness is floored at min_duty.
+        assert_eq!(calibrated.map_duty(1), 16);
+        assert_eq!(calibrated.map_duty(5), 16);
+        assert!(calibrated.map_duty(25) < linear.map_duty(25));
+
+        // Full scale and above clamp to max_duty.
+        assert_eq!(linear.map_duty(100), 255);
+        assert_eq!(calibrated.map_duty(100), 255);
+        assert_eq!(calibrated.map_duty(150), 255);
+        assert_eq!(calibrated.map_active_low_duty(100), 0);
+
+        // Linear vs calibrated curve comparison at midpoint.
+        assert_eq!(linear.map_duty(50), 127);
+        assert_eq!(calibrated.map_duty(50), 75);
+
+        // Non-monotonic LUT is detected.
+        const BAD_LUT: [u16; 4] = [0, 100, 80, 255];
+        assert!(!BacklightCurve::with_lut(100, 255, 0, &BAD_LUT).is_monotonic());
+    }
+
+    #[test]
+    fn pwm_fade_mapped_reverse_and_midflight_retarget() {
+        const GAMMA_LUT: [u16; 5] = [0, 20, 75, 160, 255];
+        let curve = BacklightCurve::with_lut(100, 255, 16, &GAMMA_LUT);
+        let mut fade = PwmFadeState::new(0);
+
+        // Fade up 0 -> 100 over 100 ticks.
+        let up = fade.retarget_mapped(0, 100, 100, &curve);
+        assert_eq!(up.from_duty, 0);
+        assert_eq!(up.to_duty, 255);
+        assert_eq!(up.duration_ticks, 100);
+
+        // Midpoint at t = 50 -> logical 50 -> calibrated physical 75.
+        assert_eq!(fade.sample_mapped(50, &curve), 75);
+
+        // Reverse fade mid-flight: from logical 50 toward 0 over 50 ticks.
+        let down = fade.retarget_mapped(50, 0, 50, &curve);
+        assert_eq!(down.from_duty, 75);
+        assert_eq!(down.to_duty, 0);
+        assert_eq!(down.duration_ticks, 50);
+
+        // Settled at t = 100 -> physical 0 (off).
+        assert_eq!(fade.sample_mapped(100, &curve), 0);
+        assert!(!fade.is_active(100));
     }
 }
