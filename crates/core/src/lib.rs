@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
 pub mod int01;
+pub mod migrate;
 
 pub const BOARD: &str = "esp32-c3-devkitm-1";
 pub const TARGET: &str = "riscv32imc-unknown-none-elf";
@@ -161,6 +162,8 @@ impl RenderConfig {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_version: Option<u32>,
     pub board: String,
     pub monitor_baud: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,6 +237,7 @@ pub fn validate_scaffold_target(dir: &Path, board: &str, init: bool) -> Result<S
 pub fn scaffold(dir: &Path, board: String, init: bool, ui: bool) -> Result<()> {
     let name = validate_scaffold_target(dir, &board, init)?;
     let config = toml::to_string(&Project {
+        config_version: None,
         board,
         monitor_baud: 115200,
         render: None,

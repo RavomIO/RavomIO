@@ -126,6 +126,21 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// 预览或执行工程配置（mio.toml）版本迁移，支持备份与恢复
+    Migrate {
+        /// 目标配置文件路径
+        #[arg(long, default_value = "mio.toml")]
+        file: PathBuf,
+        /// 应用迁移（默认仅预览差异，不修改文件）
+        #[arg(long)]
+        apply: bool,
+        /// 自定义备份文件路径（默认为 <file>.bak）
+        #[arg(long)]
+        backup: Option<PathBuf>,
+        /// 从备份文件恢复原始配置
+        #[arg(long, conflicts_with = "apply")]
+        restore: bool,
+    },
 }
 
 #[derive(Args)]
@@ -873,6 +888,12 @@ fn run_cli() -> Result<()> {
         Action::Preview => run_preview_or_sim(None),
         Action::Sim { speed } => run_preview_or_sim(Some(speed)),
         Action::Doctor { json } => run_doctor(json),
+        Action::Migrate {
+            file,
+            apply,
+            backup,
+            restore,
+        } => run_migrate(&file, apply, backup.as_deref(), restore),
         Action::Build {
             release,
             catcat,
@@ -906,6 +927,58 @@ fn run_cli() -> Result<()> {
             execute(Command::new("cargo").arg("clean"))
         }
     }
+}
+
+fn run_migrate(file: &Path, apply: bool, backup: Option<&Path>, restore: bool) -> Result<()> {
+    if restore {
+        let used = ravomio_core::migrate::restore_backup(file, backup)?;
+        println!("已从备份 {} 恢复 {}", used.display(), file.display());
+        return Ok(());
+    }
+
+    if apply {
+        let report = ravomio_core::migrate::apply_migration(file, backup)?;
+        if !report.plan.changed {
+            println!(
+                "{} 已是最新配置版本（v{}），无需迁移。",
+                file.display(),
+                report.plan.to_version
+            );
+            return Ok(());
+        }
+        print!("{}", report.plan.diff);
+        if let Some(backup_path) = report.backup_path {
+            println!(
+                "已将 {} 从 v{} 迁移至 v{}（原文件已备份至 {}）",
+                file.display(),
+                report.plan.from_version,
+                report.plan.to_version,
+                backup_path.display()
+            );
+        }
+        return Ok(());
+    }
+
+    let text = std::fs::read_to_string(file)
+        .with_context(|| format!("读取配置文件失败：{}", file.display()))?;
+    let plan = ravomio_core::migrate::plan_migration(&text)?;
+    if !plan.changed {
+        println!(
+            "{} 已是最新配置版本（v{}），无需迁移。",
+            file.display(),
+            plan.to_version
+        );
+        return Ok(());
+    }
+    println!(
+        "预览迁移：{} (v{} -> v{})",
+        file.display(),
+        plan.from_version,
+        plan.to_version
+    );
+    print!("{}", plan.diff);
+    println!("以上仅为预览，未修改文件。确认后请添加 --apply 执行迁移。");
+    Ok(())
 }
 
 fn main() -> ExitCode {
