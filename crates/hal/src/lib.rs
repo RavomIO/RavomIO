@@ -2270,3 +2270,5 @@ pub mod spi_arbiter;
 pub mod panel_sleep;
 
 pub mod time;
+
+pub mod epd;
