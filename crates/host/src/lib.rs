@@ -871,3 +871,5 @@ pub mod trace_channel;
 pub mod fs_gc;
 
 pub mod timeline;
+
+pub mod preview_stub;
