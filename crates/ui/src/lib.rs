@@ -6,6 +6,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod accel;
+pub mod asset_cache;
 pub mod cjk_fonts;
 pub mod damage;
 pub mod declarative;
