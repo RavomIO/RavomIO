@@ -4,6 +4,7 @@ use std::{fs, path::Path};
 
 pub mod ab_drift;
 pub mod int01;
+pub mod pins;
 
 pub const BOARD: &str = "esp32-c3-devkitm-1";
 pub const TARGET: &str = "riscv32imc-unknown-none-elf";
@@ -166,6 +167,8 @@ pub struct Project {
     pub monitor_baud: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render: Option<RenderConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pins: Option<pins::PinOverrides>,
 }
 
 impl Project {
@@ -186,6 +189,11 @@ impl Project {
         ensure!(self.monitor_baud > 0, "monitor_baud must be positive");
         if let Some(render) = &self.render {
             render.validate(BoardCapabilities::for_board(&self.board).as_ref())?;
+        }
+        if let Some(pin_overrides) = &self.pins
+            && let Some(board_pins) = pins::BoardPinMap::for_board(&self.board)
+        {
+            pins::PinTable::resolve(&board_pins, Some(pin_overrides))?;
         }
         Ok(())
     }
@@ -238,6 +246,7 @@ pub fn scaffold(dir: &Path, board: String, init: bool, ui: bool) -> Result<()> {
         board,
         monitor_baud: 115200,
         render: None,
+        pins: None,
     })?;
     if !init {
         fs::create_dir(dir)
