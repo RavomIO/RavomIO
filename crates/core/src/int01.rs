@@ -206,6 +206,140 @@ pub fn compare_replay_results(
     }
 }
 
+/// Dimensions compared by the INT-01 black-box behavior compatibility sample (Issue #66).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CompatDimension {
+    TextSize,
+    KeyEvent,
+    AnimationEndpoint,
+    StripImage,
+}
+
+impl CompatDimension {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TextSize => "text_size",
+            Self::KeyEvent => "key_event",
+            Self::AnimationEndpoint => "animation_endpoint",
+            Self::StripImage => "strip_image",
+        }
+    }
+}
+
+/// Explicit allowlist entry explaining a tolerated difference between supported and candidate Mio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedDiff {
+    pub dimension: CompatDimension,
+    pub reason: String,
+}
+
+/// Black-box behavior snapshot produced by running the same public-API scenario on a runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompatSample {
+    pub text_width: i32,
+    pub text_height: i32,
+    pub key_events: Vec<String>,
+    pub animation_endpoint: i32,
+    pub strip_rgb565: Vec<u16>,
+}
+
+/// One observed difference in a compatibility comparison, with optional allowlist justification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompatFinding {
+    pub dimension: CompatDimension,
+    pub detail: String,
+    pub allowed_reason: Option<String>,
+}
+
+/// Result of comparing supported vs candidate compatibility samples against an allowlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompatReport {
+    pub passed: bool,
+    pub findings: Vec<CompatFinding>,
+}
+
+/// Compares supported and candidate black-box behavior samples across text size, key events,
+/// animation endpoint, and strip image. Fails only when an unallowed difference is present.
+pub fn compare_compat_samples(
+    supported: &CompatSample,
+    candidate: &CompatSample,
+    allowlist: &[AllowedDiff],
+) -> CompatReport {
+    let find_reason = |dim: CompatDimension| {
+        allowlist
+            .iter()
+            .find(|entry| entry.dimension == dim && !entry.reason.trim().is_empty())
+            .map(|entry| entry.reason.clone())
+    };
+
+    let mut findings = Vec::new();
+
+    if (supported.text_width, supported.text_height) != (candidate.text_width, candidate.text_height)
+    {
+        findings.push(CompatFinding {
+            dimension: CompatDimension::TextSize,
+            detail: format!(
+                "supported=({}x{}), candidate=({}x{})",
+                supported.text_width,
+                supported.text_height,
+                candidate.text_width,
+                candidate.text_height
+            ),
+            allowed_reason: find_reason(CompatDimension::TextSize),
+        });
+    }
+
+    if supported.key_events != candidate.key_events {
+        findings.push(CompatFinding {
+            dimension: CompatDimension::KeyEvent,
+            detail: format!(
+                "supported={:?}, candidate={:?}",
+                supported.key_events, candidate.key_events
+            ),
+            allowed_reason: find_reason(CompatDimension::KeyEvent),
+        });
+    }
+
+    if supported.animation_endpoint != candidate.animation_endpoint {
+        findings.push(CompatFinding {
+            dimension: CompatDimension::AnimationEndpoint,
+            detail: format!(
+                "supported={}, candidate={}",
+                supported.animation_endpoint, candidate.animation_endpoint
+            ),
+            allowed_reason: find_reason(CompatDimension::AnimationEndpoint),
+        });
+    }
+
+    if supported.strip_rgb565 != candidate.strip_rgb565 {
+        let detail = if supported.strip_rgb565.len() != candidate.strip_rgb565.len() {
+            format!(
+                "strip length mismatch: supported={}, candidate={}",
+                supported.strip_rgb565.len(),
+                candidate.strip_rgb565.len()
+            )
+        } else if let Some((idx, (s, c))) = supported
+            .strip_rgb565
+            .iter()
+            .zip(candidate.strip_rgb565.iter())
+            .enumerate()
+            .find(|(_, (s, c))| s != c)
+        {
+            format!("strip pixel mismatch at index {idx}: supported=0x{s:04X}, candidate=0x{c:04X}")
+        } else {
+            "strip mismatch".into()
+        };
+        findings.push(CompatFinding {
+            dimension: CompatDimension::StripImage,
+            detail,
+            allowed_reason: find_reason(CompatDimension::StripImage),
+        });
+    }
+
+    let passed = findings.iter().all(|f| f.allowed_reason.is_some());
+    CompatReport { passed, findings }
+}
+
 /// Captures a deterministic snapshot of all files under `root` for fallback preservation checks.
 pub fn snapshot_tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
