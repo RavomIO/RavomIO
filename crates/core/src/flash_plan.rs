@@ -180,6 +180,8 @@ mod tests {
 
     fn sample_project() -> Project {
         Project {
+            display: None,
+            pins: None,
             board: BOARD.to_owned(),
             monitor_baud: 115200,
             render: None,

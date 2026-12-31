@@ -272,7 +272,8 @@ fn validate_candidate_toml(candidate: &str) -> Result<()> {
     };
 
     let project = Project {
-        config_version,
+        display: None,
+        pins: None,
         board,
         monitor_baud,
         render,
