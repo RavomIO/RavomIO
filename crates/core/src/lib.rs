@@ -1,3 +1,4 @@
+pub mod migrate;
 pub mod flash_plan;
 pub mod strip_report;
 pub mod assets;
