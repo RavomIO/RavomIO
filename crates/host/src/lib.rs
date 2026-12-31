@@ -879,3 +879,5 @@ pub mod idling_resource;
 pub mod skip_report;
 
 pub mod hotspot_sourcemap;
+
+pub mod heatmap;
