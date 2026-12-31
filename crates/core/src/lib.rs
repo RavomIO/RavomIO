@@ -1,3 +1,4 @@
+pub mod strip_report;
 pub mod assets;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
