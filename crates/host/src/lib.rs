@@ -851,3 +851,5 @@ pub mod sched_trace;
 pub mod event_sim;
 
 pub mod repaint_boundary;
+
+pub mod keyboard;
