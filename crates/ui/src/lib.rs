@@ -256,3 +256,8 @@ mod tests {
 
 pub mod refresh;
 pub use refresh::{FrameRefresh, RefreshRequest};
+
+pub mod prewarm;
+pub use prewarm::{
+    AssetKind, PrewarmItem, PrewarmPlan, PrewarmPolicy, PrewarmRunner, PrewarmStats, StepResult,
+};
