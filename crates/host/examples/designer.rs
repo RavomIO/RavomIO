@@ -1466,6 +1466,7 @@ fn main() -> Result<(), String> {
         window_height: STUDIO_H as u32,
         frame_interval: Duration::from_millis(16),
         show_dirty_overlay: false,
+        ..Default::default()
     };
 
     run_window(
