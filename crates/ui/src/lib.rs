@@ -14,6 +14,7 @@ pub mod deferred;
 pub mod font;
 pub mod icon;
 pub mod icons;
+pub mod image_decoder;
 pub mod motion;
 pub mod pal;
 pub mod pixel;
@@ -50,6 +51,10 @@ pub use font::{
 pub use icon::{
     draw_icon, draw_icon_aa, draw_icon_rotated, draw_icon_rotated_aa, draw_shapes_rotated_aa,
     rasterize_icon_ssaa,
+};
+pub use image_decoder::{
+    ByteStream, DecodeError, DecoderRegistry, ImageDecoder, ImageInfo, MAX_DECODERS,
+    MAX_PROBE_PREFIX, ProbeOutcome, ReplayStream, StreamError,
 };
 pub use motion::{
     AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
