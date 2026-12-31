@@ -19,6 +19,7 @@
 
 #![no_std]
 
+pub mod panel_sleep;
 pub mod runtime;
 
 use core::convert::Infallible;
