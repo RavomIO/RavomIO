@@ -19,6 +19,7 @@
 
 #![no_std]
 
+pub mod log_ratelimit;
 pub mod runtime;
 
 use core::convert::Infallible;
