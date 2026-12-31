@@ -1,6 +1,13 @@
 # RavomIO
 
-面向 ESP32-C3 的 Rust 嵌入式 CLI 原型，负责工程脚手架、桌面预览/模拟、构建与上板验证；与独立图形引擎 [Mio](https://github.com/Ravomi/Mio) 的分工及远期协同方向见 [PRD.md](PRD.md)。官网：https://ravomio.github.io/ （独立仓库）。
+面向 ESP32-C3 的 Rust 嵌入式 CLI 与跨端工具链，负责工程脚手架、桌面预览/模拟、构建诊断与上板验证；与独立图形引擎 [Mio](https://github.com/RavomIO/Mio) 的分工及远期协同方向见 [PRD.md](PRD.md)。官网：https://ravomio.github.io/ （独立仓库）。
+
+## 近期合入的能力亮点
+
+- **CLI 与工程管理**（`crates/cli`、`crates/core`）：支持 `mio explain` 重建原因诊断、向上自动定位工程根目录（`--project`）、`flash`/`clean` 的 `--dry-run` 预览、多板显式端口校验、`Ctrl-C` 子进程组清理、串口日志轮转/模块过滤/断线重连，以及版本化 JSON Schema（`schemas/cli/v1/`）。
+- **构建与配置安全**（`crates/core`）：分区大小与重叠预检、`mio.toml` 源码定位诊断与版本迁移预览/备份/回滚、三方模板升级冲突检测、并发构建目录隔离、链接映射表（`link_map`）解析与 RAM 预算分析。
+- **HAL 与面板驱动原语**（`crates/hal`）：ISR 到 UI 有界事件队列、协作式条带让步与看门狗进度监控、非阻塞 EPD 刷新与温度区策略、窗口对齐、DMA 弹性缓冲 / D-cache 维护特征、RGB VBLANK 交换与 SPI 波特率恢复。
+- **宿主仿真与可观测性**（`crates/host`、`crates/ui`）：Perfetto Trace Event JSON 导出、帧耗时调试器与冷启动/唤醒分段计时、像素拾取与布局检查器、无障碍语义树 diff、输入轨迹缩减器、黄金截图审批流程与帧率质量滞回降级控制器。
 
 ## 本地试用
 
