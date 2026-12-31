@@ -19,6 +19,7 @@
 
 #![no_std]
 
+pub mod dma2d;
 pub mod runtime;
 
 use core::convert::Infallible;
