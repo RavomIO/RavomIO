@@ -63,6 +63,9 @@ impl fmt::Display for HotReloadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "hot-reload I/O error: {e}"),
+            Self::Spec(SpecError::Parse { line, kind }) => {
+                write!(f, "line {line}: declarative parse error: {kind:?}")
+            }
             Self::Spec(e) => write!(f, "declarative spec error: {e:?}"),
             Self::NoActiveSpec => write!(f, "no active validated UiSpec loaded"),
         }
@@ -84,12 +87,14 @@ impl From<SpecError> for HotReloadError {
 }
 
 /// Watches a declarative UI DSL file, validates edits, and preserves the last-known-good
-/// [`UiSpec`] on parse/validation errors.
+/// [`UiSpec`] and compatible focus state on parse/validation/I/O errors.
 pub struct DeclarativeHotReload {
     path: PathBuf,
     last_mtime: Option<SystemTime>,
     last_raw_hash: Option<u64>,
     active_spec: Option<UiSpec>,
+    focused_id: Option<String>,
+    last_error: Option<String>,
 }
 
 impl DeclarativeHotReload {
@@ -100,6 +105,8 @@ impl DeclarativeHotReload {
             last_mtime: None,
             last_raw_hash: None,
             active_spec: None,
+            focused_id: None,
+            last_error: None,
         }
     }
 
@@ -115,30 +122,94 @@ impl DeclarativeHotReload {
         self.active_spec.as_ref()
     }
 
-    /// Hash of the last loaded raw DSL source.
+    /// Hash of the last loaded valid raw DSL source.
     #[inline]
     pub fn spec_hash(&self) -> Option<u64> {
         self.last_raw_hash
     }
 
+    /// Currently focused node ID, preserved across compatible reloads.
+    #[inline]
+    pub fn focused_id(&self) -> Option<&str> {
+        self.focused_id.as_deref()
+    }
+
+    /// Updates the focused node ID. Returns `false` if `Some(id)` does not exist in the active spec.
+    pub fn set_focused_id(&mut self, id: Option<&str>) -> bool {
+        match id {
+            None => {
+                self.focused_id = None;
+                true
+            }
+            Some(target) => {
+                if self
+                    .active_spec
+                    .as_ref()
+                    .is_some_and(|spec| spec.find_index(target).is_some())
+                {
+                    self.focused_id = Some(target.to_owned());
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Diagnostic message from the most recent failed reload attempt, if any.
+    #[inline]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
     /// Polls the watched file for changes, parsing and validating any new content.
     ///
     /// Returns `Ok(true)` if a new valid spec was loaded, `Ok(false)` if unchanged.
-    /// On parse or validation errors, the previous valid `active_spec` is preserved.
+    /// On I/O, parse, or validation errors, the previous valid `active_spec`, `last_mtime`,
+    /// `last_raw_hash`, and `focused_id` are preserved, and `last_error` is updated.
     pub fn poll_reload(&mut self) -> Result<bool, HotReloadError> {
-        let meta = fs::metadata(&self.path)?;
+        let meta = match fs::metadata(&self.path) {
+            Ok(m) => m,
+            Err(e) => {
+                let err = HotReloadError::Io(e);
+                self.last_error = Some(format!("{}: {err}", self.path.display()));
+                return Err(err);
+            }
+        };
         let mtime = meta.modified().ok();
-        let text = fs::read_to_string(&self.path)?;
+        let text = match fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) => {
+                let err = HotReloadError::Io(e);
+                self.last_error = Some(format!("{}: {err}", self.path.display()));
+                return Err(err);
+            }
+        };
         let raw_hash = fnv1a64(text.as_bytes());
 
         if self.last_mtime == mtime && self.last_raw_hash == Some(raw_hash) {
             return Ok(false);
         }
 
+        let parsed = match UiSpec::parse_dsl(&text) {
+            Ok(spec) => spec,
+            Err(e) => {
+                let err = HotReloadError::Spec(e);
+                self.last_error = Some(format!("{}: {err}", self.path.display()));
+                return Err(err);
+            }
+        };
+
+        // Commit candidate only after parse and validation succeed.
         self.last_mtime = mtime;
-        let parsed = UiSpec::parse_dsl(&text)?;
         self.last_raw_hash = Some(raw_hash);
+        if let Some(id) = self.focused_id.as_deref()
+            && parsed.find_index(id).is_none()
+        {
+            self.focused_id = None;
+        }
         self.active_spec = Some(parsed);
+        self.last_error = None;
         Ok(true)
     }
 
