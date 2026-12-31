@@ -16,6 +16,192 @@
 //! microseconds or milliseconds), so every type works identically in both `embassy` async tasks
 //! and bare-metal polling loops.
 
+use ravomio_ui::{DamageList, IRect};
+
+/// A single present snapshot paired with its accumulated physical-pixel damage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentFrame<S, const D: usize> {
+    /// Monotonic sequence number assigned when the latest state in this frame was submitted.
+    pub seq: u64,
+    /// Latest application/display state to render.
+    pub state: S,
+    /// Accumulated dirty rectangles relative to the last acknowledged frame.
+    pub damage: DamageList<D>,
+}
+
+/// Runtime counters reported by [`PresentCoalescer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct PresentStats {
+    /// Total number of `submit` calls accepted.
+    pub submitted: u64,
+    /// Number of intermediate pending states overwritten/coalesced before presentation.
+    pub coalesced: u64,
+    /// Number of frames transferred into the in-flight slot.
+    pub started: u64,
+    /// Number of frames acknowledged as completed by the panel.
+    pub completed: u64,
+    /// Peak number of queued pending frames observed (bounded at `1`).
+    pub peak_pending_depth: usize,
+}
+
+/// Bounded-depth display present coalescer for slow panels (`#![no_std]`, zero-heap).
+///
+/// Retains at most two slots:
+/// - `in_flight`: the frame currently being transmitted to the panel.
+/// - `pending`: the latest pending state with damage accumulated relative to the last
+///   acknowledged frame.
+///
+/// While the panel is busy, repeated [`Self::submit`] calls overwrite `pending` with the newest
+/// state and union its dirty rectangles into `pending.damage`, so the pending queue depth never
+/// exceeds `1`. Business events (such as keypad presses) are processed separately in order and
+/// are never dropped when intermediate visual frames are coalesced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentCoalescer<S, const D: usize> {
+    in_flight: Option<PresentFrame<S, D>>,
+    pending: Option<PresentFrame<S, D>>,
+    bounds: Option<IRect>,
+    next_seq: u64,
+    stats: PresentStats,
+}
+
+impl<S, const D: usize> Default for PresentCoalescer<S, D> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S, const D: usize> PresentCoalescer<S, D> {
+    /// Creates an empty coalescer with no clipping bounds.
+    pub const fn new() -> Self {
+        Self {
+            in_flight: None,
+            pending: None,
+            bounds: None,
+            next_seq: 1,
+            stats: PresentStats {
+                submitted: 0,
+                coalesced: 0,
+                started: 0,
+                completed: 0,
+                peak_pending_depth: 0,
+            },
+        }
+    }
+
+    /// Creates an empty coalescer whose accumulated damage lists are clipped to `bounds`.
+    pub const fn with_bounds(bounds: IRect) -> Self {
+        Self {
+            in_flight: None,
+            pending: None,
+            bounds: Some(bounds),
+            next_seq: 1,
+            stats: PresentStats {
+                submitted: 0,
+                coalesced: 0,
+                started: 0,
+                completed: 0,
+                peak_pending_depth: 0,
+            },
+        }
+    }
+
+    /// Returns `true` if a frame is currently being transmitted to the panel.
+    #[inline]
+    pub const fn is_busy(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    /// Returns `true` if a pending state is waiting to be presented.
+    #[inline]
+    pub const fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Current number of queued pending frames (`0` or `1`).
+    #[inline]
+    pub const fn pending_depth(&self) -> usize {
+        if self.pending.is_some() { 1 } else { 0 }
+    }
+
+    /// Cumulative coalescing and throughput statistics.
+    #[inline]
+    pub const fn stats(&self) -> PresentStats {
+        self.stats
+    }
+
+    /// Borrows the currently in-flight frame, if any.
+    #[inline]
+    pub const fn in_flight(&self) -> Option<&PresentFrame<S, D>> {
+        self.in_flight.as_ref()
+    }
+
+    /// Borrows the latest pending frame, if any.
+    #[inline]
+    pub const fn pending(&self) -> Option<&PresentFrame<S, D>> {
+        self.pending.as_ref()
+    }
+
+    /// Submits a new display state and its dirty rectangles.
+    ///
+    /// If a pending frame already exists (either because the panel is busy or before the caller
+    /// calls [`Self::start_present`]), the state is replaced with `state` and all rectangles in
+    /// `dirty` are merged into the existing pending damage list.
+    ///
+    /// Returns the monotonic sequence number assigned to this submission.
+    pub fn submit(&mut self, state: S, dirty: &[IRect]) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.stats.submitted = self.stats.submitted.saturating_add(1);
+
+        if let Some(ref mut pending) = self.pending {
+            pending.seq = seq;
+            pending.state = state;
+            for &rect in dirty {
+                pending.damage.push(rect);
+            }
+            self.stats.coalesced = self.stats.coalesced.saturating_add(1);
+        } else {
+            let mut damage = match self.bounds {
+                Some(b) => DamageList::with_bounds(b),
+                None => DamageList::new(),
+            };
+            for &rect in dirty {
+                damage.push(rect);
+            }
+            self.pending = Some(PresentFrame { seq, state, damage });
+            if self.stats.peak_pending_depth < 1 {
+                self.stats.peak_pending_depth = 1;
+            }
+        }
+
+        seq
+    }
+
+    /// Moves the pending frame into the in-flight slot if the panel is idle.
+    ///
+    /// Returns `None` if the panel is already busy or there is no pending frame.
+    pub fn start_present(&mut self) -> Option<&PresentFrame<S, D>> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        let next = self.pending.take()?;
+        self.in_flight = Some(next);
+        self.stats.started = self.stats.started.saturating_add(1);
+        self.in_flight.as_ref()
+    }
+
+    /// Acknowledges completion of the in-flight panel transfer and returns it.
+    ///
+    /// Any pending state submitted while the panel was busy remains queued in `pending` with its
+    /// accumulated damage intact, ready for the next [`Self::start_present`].
+    pub fn finish_present(&mut self) -> Option<PresentFrame<S, D>> {
+        let finished = self.in_flight.take()?;
+        self.stats.completed = self.stats.completed.saturating_add(1);
+        Some(finished)
+    }
+}
+
 /// Debounced dirty-flag persistence state machine.
 ///
 /// Instead of erasing/writing Flash synchronously inside a button or knob callback, call
@@ -759,6 +945,175 @@ mod tests {
         assert_eq!(
             pacer.schedule(false, persist.remaining_ticks(1_570_000)),
             (FrameMode::Idle, 20_000)
+        );
+    }
+
+    #[test]
+    fn present_coalescer_100_updates_3_refreshes_bounded_queue_and_exact_image() {
+        const W: usize = 16;
+        const H: usize = 8;
+        let bounds = IRect {
+            x0: 0,
+            y0: 0,
+            x1: W as i32,
+            y1: H as i32,
+        };
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct AppState {
+            cells: [u8; 4],
+            key_events: u32,
+        }
+
+        let render_rect = |fb: &mut [u8; W * H], state: &AppState, rect: IRect| {
+            let clipped = rect.intersect(bounds);
+            for y in clipped.y0..clipped.y1 {
+                for x in clipped.x0..clipped.x1 {
+                    let quadrant = (y as usize / 4) * 2 + (x as usize / 8);
+                    fb[y as usize * W + x as usize] = state.cells[quadrant];
+                }
+            }
+        };
+
+        let mut coalescer: PresentCoalescer<AppState, 4> = PresentCoalescer::with_bounds(bounds);
+        let mut panel_fb = [0u8; W * H];
+        let mut state = AppState {
+            cells: [0; 4],
+            key_events: 0,
+        };
+
+        let quadrant_rect = |q: usize| {
+            let qx = (q % 2) as i32 * 8;
+            let qy = (q / 2) as i32 * 4;
+            IRect {
+                x0: qx,
+                y0: qy,
+                x1: qx + 8,
+                y1: qy + 4,
+            }
+        };
+
+        // Process 100 ordered updates (each represents a key event + dirty quadrant).
+        // Simulate a slow panel that only finishes 3 refreshes (at updates 1, 50, and 100).
+        for step in 1u8..=100 {
+            // Business events are processed sequentially and never dropped.
+            state.key_events += 1;
+            let q = (step as usize) % 4;
+            state.cells[q] = step;
+            let dirty = [quadrant_rect(q)];
+            let seq = coalescer.submit(state, &dirty);
+            assert_eq!(seq, step as u64);
+            assert!(coalescer.pending_depth() <= 1);
+
+            if step == 1 {
+                // First refresh starts immediately while panel is idle.
+                let frame = coalescer.start_present().expect("first frame starts");
+                assert_eq!(frame.seq, 1);
+                assert!(coalescer.is_busy());
+                assert!(!coalescer.has_pending());
+            } else if step == 50 {
+                // First refresh completes; second refresh starts with coalesced state 50.
+                let done = coalescer.finish_present().expect("first frame finishes");
+                for &r in done.damage.as_slice() {
+                    render_rect(&mut panel_fb, &done.state, r);
+                }
+                let next = coalescer.start_present().expect("second frame starts");
+                assert_eq!(next.seq, 50);
+                assert_eq!(next.state.key_events, 50);
+            }
+        }
+
+        // Complete the second in-flight refresh and flush the final coalesced frame (#3).
+        let done2 = coalescer.finish_present().expect("second frame finishes");
+        for &r in done2.damage.as_slice() {
+            render_rect(&mut panel_fb, &done2.state, r);
+        }
+        let third = coalescer.start_present().expect("third frame starts");
+        assert_eq!(third.seq, 100);
+        assert_eq!(third.state.key_events, 100);
+        let done3 = coalescer.finish_present().expect("third frame finishes");
+        for &r in done3.damage.as_slice() {
+            render_rect(&mut panel_fb, &done3.state, r);
+        }
+
+        // Queue is empty, stats reflect 100 submitted, 97 coalesced, 3 completed, peak depth 1.
+        assert!(!coalescer.is_busy());
+        assert!(!coalescer.has_pending());
+        assert_eq!(
+            coalescer.stats(),
+            PresentStats {
+                submitted: 100,
+                coalesced: 97,
+                started: 3,
+                completed: 3,
+                peak_pending_depth: 1,
+            }
+        );
+
+        // Final panel image must match a full redraw of the latest state identically.
+        let mut full_redraw = [0u8; W * H];
+        render_rect(&mut full_redraw, &state, bounds);
+        assert_eq!(panel_fb, full_redraw);
+        assert_eq!(done3.state.key_events, 100);
+    }
+
+    #[test]
+    fn present_coalescer_ignores_start_while_busy_and_clips_damage() {
+        let bounds = IRect {
+            x0: 0,
+            y0: 0,
+            x1: 10,
+            y1: 10,
+        };
+        let mut c: PresentCoalescer<u32, 2> = PresentCoalescer::with_bounds(bounds);
+        assert_eq!(c.start_present(), None);
+        assert_eq!(c.finish_present(), None);
+
+        c.submit(
+            1,
+            &[IRect {
+                x0: -5,
+                y0: -5,
+                x1: 5,
+                y1: 5,
+            }],
+        );
+        let f = c.start_present().unwrap();
+        assert_eq!(
+            f.damage.as_slice(),
+            &[IRect {
+                x0: 0,
+                y0: 0,
+                x1: 5,
+                y1: 5
+            }]
+        );
+
+        c.submit(
+            2,
+            &[IRect {
+                x0: 8,
+                y0: 8,
+                x1: 20,
+                y1: 20,
+            }],
+        );
+        // Busy panel rejects a concurrent start_present.
+        assert!(c.start_present().is_none());
+        assert_eq!(c.pending_depth(), 1);
+
+        let done = c.finish_present().unwrap();
+        assert_eq!(done.state, 1);
+        let next = c.start_present().unwrap();
+        assert_eq!(next.state, 2);
+        assert_eq!(
+            next.damage.as_slice(),
+            &[IRect {
+                x0: 8,
+                y0: 8,
+                x1: 10,
+                y1: 10
+            }]
         );
     }
 }
