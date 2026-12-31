@@ -267,3 +267,125 @@ fn linux_fb_sink_rejects_invalid_bpp_stride_and_short_file() {
 
     let _ = fs::remove_file(&path);
 }
+
+#[test]
+fn evdev_mapper_handles_disconnect_syn_dropped_and_reconnect() {
+    use ravomio_host::linux_fb::{EvdevMapper, RawInputEvent};
+    let mut mapper = EvdevMapper::new();
+
+    // Move and press on first device (e.g. 0..120).
+    assert_eq!(
+        mapper.map_event(RawInputEvent {
+            event_type: EvdevMapper::EV_ABS,
+            code: EvdevMapper::ABS_X,
+            value: 100,
+        }),
+        None
+    );
+    assert_eq!(
+        mapper.map_event(RawInputEvent {
+            event_type: EvdevMapper::EV_ABS,
+            code: EvdevMapper::ABS_Y,
+            value: 50,
+        }),
+        None
+    );
+    assert_eq!(
+        mapper.map_event(RawInputEvent {
+            event_type: EvdevMapper::EV_SYN,
+            code: EvdevMapper::SYN_REPORT,
+            value: 0,
+        }),
+        Some(PalEvent::PointerMove { x: 100, y: 50 })
+    );
+    assert_eq!(
+        mapper.map_event(RawInputEvent {
+            event_type: EvdevMapper::EV_KEY,
+            code: EvdevMapper::BTN_TOUCH,
+            value: 1,
+        }),
+        Some(PalEvent::PointerDown { x: 100, y: 50 })
+    );
+    // Duplicate press while already down is ignored.
+    assert_eq!(
+        mapper.map_event(RawInputEvent {
+            event_type: EvdevMapper::EV_KEY,
+            code: EvdevMapper::BTN_TOUCH,
+            value: 1,
+        }),
+        None
+    );
+
+    // Partial move followed by SYN_DROPPED discards the uncommitted move and releases pointer.
+    assert_eq!(
+        mapper.map_event(RawInputEvent {
+            event_type: EvdevMapper::EV_ABS,
+            code: EvdevMapper::ABS_X,
+            value: 200,
+        }),
+        None
+    );
+    assert_eq!(
+        mapper.map_event(RawInputEvent {
+            event_type: EvdevMapper::EV_SYN,
+            code: EvdevMapper::SYN_DROPPED,
+            value: 0,
+        }),
+        Some(PalEvent::PointerUp { x: 200, y: 50 })
+    );
+    // Subsequent SYN_REPORT without new ABS events does not emit a stale move.
+    assert_eq!(
+        mapper.map_event(RawInputEvent {
+            event_type: EvdevMapper::EV_SYN,
+            code: EvdevMapper::SYN_REPORT,
+            value: 0,
+        }),
+        None
+    );
+    // Stray release after lost sync does not emit a ghost PointerUp.
+    assert_eq!(
+        mapper.map_event(RawInputEvent {
+            event_type: EvdevMapper::EV_KEY,
+            code: EvdevMapper::BTN_TOUCH,
+            value: 0,
+        }),
+        None
+    );
+
+    // Reconnect: reset clears state; holding touch then calling reset releases cleanly.
+    assert_eq!(mapper.reset(), None);
+    assert_eq!(
+        mapper.map_event(RawInputEvent {
+            event_type: EvdevMapper::EV_ABS,
+            code: EvdevMapper::ABS_X,
+            value: 480,
+        }),
+        None
+    );
+    assert_eq!(
+        mapper.map_event(RawInputEvent {
+            event_type: EvdevMapper::EV_ABS,
+            code: EvdevMapper::ABS_Y,
+            value: 320,
+        }),
+        None
+    );
+    assert_eq!(
+        mapper.map_event(RawInputEvent {
+            event_type: EvdevMapper::EV_SYN,
+            code: EvdevMapper::SYN_REPORT,
+            value: 0,
+        }),
+        Some(PalEvent::PointerMove { x: 480, y: 320 })
+    );
+    assert_eq!(
+        mapper.map_event(RawInputEvent {
+            event_type: EvdevMapper::EV_KEY,
+            code: EvdevMapper::BTN_TOUCH,
+            value: 1,
+        }),
+        Some(PalEvent::PointerDown { x: 480, y: 320 })
+    );
+    assert_eq!(mapper.reset(), Some(PalEvent::PointerUp { x: 480, y: 320 }));
+    assert_eq!(mapper.reset(), None);
+}

@@ -254,17 +254,25 @@ impl RawInputEvent {
 }
 
 /// Stateful converter mapping raw Linux `evdev` (`EV_KEY`, `EV_ABS`, `EV_SYN`) packets into [`PalEvent`]s.
+///
+/// Tracks `SYN_REPORT` / `SYN_DROPPED` boundaries and active pointer state so callers can call
+/// [`EvdevMapper::reset`] on device disconnect/reconnect without leaving stuck drags or emitting
+/// spurious clicks.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EvdevMapper {
     abs_x: i32,
     abs_y: i32,
     pending_move: bool,
+    pointer_down: bool,
 }
 
 impl EvdevMapper {
     pub const EV_SYN: u16 = 0x00;
     pub const EV_KEY: u16 = 0x01;
     pub const EV_ABS: u16 = 0x03;
+
+    pub const SYN_REPORT: u16 = 0x00;
+    pub const SYN_DROPPED: u16 = 0x03;
 
     pub const ABS_X: u16 = 0x00;
     pub const ABS_Y: u16 = 0x01;
@@ -288,7 +296,25 @@ impl EvdevMapper {
             abs_x: 0,
             abs_y: 0,
             pending_move: false,
+            pointer_down: false,
         }
+    }
+
+    /// Resets transient input state (e.g. on device disconnect or reconnect).
+    ///
+    /// If the pointer was held down when reset, emits a synthetic [`PalEvent::PointerUp`] at the
+    /// last known position so downstream UI state does not keep a dangling drag. Clears cached
+    /// coordinates and any pending uncommitted move so a reconnected device starts clean.
+    pub fn reset(&mut self) -> Option<PalEvent> {
+        let release = self.pointer_down.then_some(PalEvent::PointerUp {
+            x: self.abs_x,
+            y: self.abs_y,
+        });
+        self.abs_x = 0;
+        self.abs_y = 0;
+        self.pending_move = false;
+        self.pointer_down = false;
+        release
     }
 
     /// Feeds one [`RawInputEvent`] and optionally emits a high-level [`PalEvent`].
@@ -307,22 +333,32 @@ impl EvdevMapper {
                 }
                 _ => None,
             },
-            Self::EV_SYN if self.pending_move => {
-                self.pending_move = false;
-                Some(PalEvent::PointerMove {
-                    x: self.abs_x,
-                    y: self.abs_y,
-                })
-            }
+            Self::EV_SYN => match ev.code {
+                Self::SYN_REPORT if self.pending_move => {
+                    self.pending_move = false;
+                    Some(PalEvent::PointerMove {
+                        x: self.abs_x,
+                        y: self.abs_y,
+                    })
+                }
+                Self::SYN_DROPPED => self.reset(),
+                _ => None,
+            },
             Self::EV_KEY => match (ev.code, ev.value) {
-                (Self::BTN_TOUCH | Self::BTN_LEFT, 1) => Some(PalEvent::PointerDown {
-                    x: self.abs_x,
-                    y: self.abs_y,
-                }),
-                (Self::BTN_TOUCH | Self::BTN_LEFT, 0) => Some(PalEvent::PointerUp {
-                    x: self.abs_x,
-                    y: self.abs_y,
-                }),
+                (Self::BTN_TOUCH | Self::BTN_LEFT, 1) if !self.pointer_down => {
+                    self.pointer_down = true;
+                    Some(PalEvent::PointerDown {
+                        x: self.abs_x,
+                        y: self.abs_y,
+                    })
+                }
+                (Self::BTN_TOUCH | Self::BTN_LEFT, 0) if self.pointer_down => {
+                    self.pointer_down = false;
+                    Some(PalEvent::PointerUp {
+                        x: self.abs_x,
+                        y: self.abs_y,
+                    })
+                }
                 // Press (`1`) or typematic repeat (`2`) for navigation keys:
                 (Self::KEY_DOWN | Self::KEY_TAB, 1 | 2) => Some(PalEvent::FocusNext),
                 (Self::KEY_UP, 1 | 2) => Some(PalEvent::FocusPrev),
