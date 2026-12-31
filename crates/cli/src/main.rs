@@ -1,9 +1,14 @@
+mod cleanup;
 mod terminal;
 mod timings;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cargo_metadata::Message;
 use clap::{Args, Parser, Subcommand};
+use cleanup::{
+    EXIT_CODE_INTERRUPTED, InterruptStage, InterruptedError, execute_cancellable,
+    run_command_cancellable,
+};
 use ravomio_core::{BOARD, Project, TARGET, scaffold, validate_scaffold_target};
 use serde::Serialize;
 use std::{
@@ -35,6 +40,7 @@ const AFTER_HELP: &str = "\
 
 退出码：
   0    执行成功
+  130  收到 Ctrl-C (SIGINT) 中断，已清理子进程并恢复终端状态
   非0  参数缺失、配置/构建/设备操作失败，或用户在确认前取消";
 
 #[derive(Parser)]
@@ -221,25 +227,18 @@ fn load_project_guided() -> Result<Project> {
     })
 }
 
-fn execute(cmd: &mut Command) -> Result<()> {
-    let status = cmd
-        .status()
-        .with_context(|| format!("无法启动外部命令 {cmd:?}"))?;
-    ensure!(status.success(), "命令退出非零 {cmd:?}: {status}");
-    Ok(())
-}
-
 enum BuildError {
     CargoLaunch(String),
     CargoFailed(String),
     ArtifactCount(usize),
     StreamParse(String),
+    Interrupted(InterruptedError),
 }
 
 impl BuildError {
     fn stage(&self) -> &'static str {
         match self {
-            Self::CargoLaunch(_) | Self::CargoFailed(_) => "cargo_build",
+            Self::CargoLaunch(_) | Self::CargoFailed(_) | Self::Interrupted(_) => "cargo_build",
             Self::ArtifactCount(_) | Self::StreamParse(_) => "artifact_resolution",
         }
     }
@@ -258,6 +257,14 @@ impl BuildError {
                 format!("期望唯一固件二进制产物，实际检测到 {n} 个")
             }
             Self::StreamParse(e) => format!("无法解析 Cargo 构建产物 JSON 流：{e}"),
+            Self::Interrupted(e) => e.to_string(),
+        }
+    }
+
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Interrupted(e) => anyhow!(e),
+            other => anyhow!("{}", other.message()),
         }
     }
 }
@@ -281,9 +288,10 @@ fn build_firmware(release: bool, catcat: bool, inherit_stderr: bool) -> std::res
     } else {
         cargo.stderr(Stdio::piped());
     }
-    let output = cargo
-        .output()
-        .map_err(|e| BuildError::CargoLaunch(e.to_string()))?;
+    let output = cleanup::output_cancellable(&mut cargo, InterruptStage::Build).map_err(|e| match e {
+        cleanup::OutputError::Launch(msg) => BuildError::CargoLaunch(msg),
+        cleanup::OutputError::Interrupted(err) => BuildError::Interrupted(err),
+    })?;
     if !output.status.success() {
         let stderr_tail = String::from_utf8_lossy(&output.stderr)
             .lines()
@@ -322,13 +330,13 @@ fn device(action: &str, port: Option<String>) -> Command {
 fn upload(opts: Upload, monitor: bool) -> Result<()> {
     let project = load_project_guided()?;
     let image = build_firmware(opts.release, opts.catcat, true)
-        .map_err(|e| anyhow!("{}", e.message()))?;
+        .map_err(BuildError::into_anyhow)?;
     let mut cmd = device("flash", opts.port);
     if monitor {
         cmd.args(["--monitor", "--monitor-baud"])
             .arg(project.monitor_baud.to_string());
     }
-    execute(cmd.arg(image))
+    execute_cancellable(cmd.arg(image), InterruptStage::Flash)
 }
 
 fn emit_timings_report(report: &timings::RunTimingsReport, json: bool) -> Result<()> {
@@ -431,7 +439,7 @@ fn run_with_timings(
                 }
             })
     } else {
-        execute(&mut flash_cmd)
+        execute_cancellable(&mut flash_cmd, InterruptStage::Flash)
     };
     let flash_ms = Some(flash_start.elapsed().as_millis() as u64);
     if let Err(err) = flash_res {
@@ -663,7 +671,7 @@ fn run_build(release: bool, catcat: bool, json: bool) -> Result<()> {
     } else {
         load_project_guided()?;
         let image = build_firmware(release, catcat, true)
-            .map_err(|e| anyhow!("{}", e.message()))?;
+            .map_err(BuildError::into_anyhow)?;
         println!("{}", image.display());
         Ok(())
     }
@@ -826,9 +834,7 @@ fn run_preview_or_sim(sim_speed: Option<u32>) -> Result<()> {
     if let Some(speed) = sim_speed {
         cargo.args(["--", "--sim"]).arg(speed.to_string());
     }
-    let status = cargo
-        .status()
-        .with_context(|| format!("无法启动预览进程 {cargo:?}"))?;
+    let status = run_command_cancellable(&mut cargo, InterruptStage::Preview)?;
     if !status.success() {
         if headless_linux {
             return Err(anyhow!(GuidedError {
@@ -895,23 +901,30 @@ fn run_cli() -> Result<()> {
         }
         Action::Monitor { port, baud } => {
             let project = load_project_guided()?;
-            execute(
+            execute_cancellable(
                 device("monitor", port)
                     .arg("--monitor-baud")
                     .arg(baud.unwrap_or(project.monitor_baud).to_string()),
+                InterruptStage::Monitor,
             )
         }
         Action::Clean => {
             load_project_guided()?;
-            execute(Command::new("cargo").arg("clean"))
+            execute_cancellable(Command::new("cargo").arg("clean"), InterruptStage::Generic)
         }
     }
 }
 
 fn main() -> ExitCode {
+    cleanup::install_signal_handler();
     match run_cli() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            if let Some(interrupted) = err.downcast_ref::<InterruptedError>() {
+                cleanup::restore_terminal();
+                terminal::print_error(interrupted.stage.recovery_message(), &[], None);
+                return ExitCode::from(EXIT_CODE_INTERRUPTED);
+            }
             if err.downcast_ref::<SilentExit>().is_some() {
                 return ExitCode::FAILURE;
             }
