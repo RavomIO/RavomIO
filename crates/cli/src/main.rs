@@ -126,6 +126,33 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// 输出板型推荐条带高度与单/双缓冲组合报告
+    StripReport {
+        /// 屏幕宽度（像素）
+        #[arg(long, default_value_t = 284)]
+        width: u16,
+        /// 屏幕高度（像素）
+        #[arg(long, default_value_t = 240)]
+        height: u16,
+        /// 每像素字节数（RGB565 为 2）
+        #[arg(long, default_value_t = 2)]
+        bpp: u8,
+        /// 条带缓冲可用 RAM 预算（字节）
+        #[arg(long, default_value_t = 32768)]
+        budget: usize,
+        /// 缓冲地址/大小对齐字节数（2 的幂）
+        #[arg(long, default_value_t = 4)]
+        align: usize,
+        /// SPI 总线时钟频率（Hz），用于理论传输下限
+        #[arg(long, default_value_t = 40_000_000)]
+        spi_hz: u32,
+        /// 标注为实板测量数据（默认为 host 模拟/理论下限）
+        #[arg(long)]
+        measured: bool,
+        /// 以带版本号的 JSON 文档输出报告
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
@@ -873,6 +900,41 @@ fn run_cli() -> Result<()> {
         Action::Preview => run_preview_or_sim(None),
         Action::Sim { speed } => run_preview_or_sim(Some(speed)),
         Action::Doctor { json } => run_doctor(json),
+        Action::StripReport {
+            width,
+            height,
+            bpp,
+            budget,
+            align,
+            spi_hz,
+            measured,
+            json,
+        } => {
+            use ravomio_core::strip_report::{
+                DataSource, StripReportInput, format_strip_report_text, generate_strip_report,
+            };
+            let input = StripReportInput {
+                width,
+                height,
+                bytes_per_pixel: bpp,
+                ram_budget_bytes: budget,
+                alignment_bytes: align,
+                spi_clock_hz: spi_hz,
+                data_source: if measured {
+                    DataSource::Measured
+                } else {
+                    DataSource::Simulated
+                },
+                calibration_note: None,
+            };
+            let report = generate_strip_report(&input)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_strip_report_text(&report));
+            }
+            Ok(())
+        }
         Action::Build {
             release,
             catcat,
