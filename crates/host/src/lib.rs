@@ -847,3 +847,5 @@ pub mod task_dag;
 pub mod task_progress;
 
 pub mod sched_trace;
+
+pub mod event_sim;
