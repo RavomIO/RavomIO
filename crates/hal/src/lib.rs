@@ -1902,3 +1902,5 @@ pub mod rgb_vsync;
 pub mod flush;
 
 pub mod flush_wait;
+
+pub mod pm;
