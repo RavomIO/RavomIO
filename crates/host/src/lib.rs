@@ -843,3 +843,5 @@ pub mod relayout_diag;
 pub mod asset_pipeline;
 
 pub mod task_dag;
+
+pub mod task_progress;
