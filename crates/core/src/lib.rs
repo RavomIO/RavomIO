@@ -861,3 +861,5 @@ pub mod snapshot;
 pub mod template_check;
 
 pub mod partition;
+
+mod diagnostics;
