@@ -863,3 +863,5 @@ pub mod dep_graph;
 pub mod led_lcd_jitter;
 
 pub mod flash_irq_latency;
+
+pub mod event_prof;
