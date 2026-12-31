@@ -115,6 +115,225 @@ impl<const N: usize> DamageList<N> {
             self.len = 1;
         }
     }
+
+    /// Expands, clips, and re-merges recorded dirty rectangles to satisfy `granularity`
+    /// within `bounds` *before* rendering starts, so the render buffer always contains
+    /// every pixel the display controller will flush.
+    ///
+    /// Returns the planned [`DamageList`] together with [`GranularityStats`] recording
+    /// extra pixels introduced by alignment and the merged window count. When a
+    /// constraint cannot be satisfied inside `bounds` and `granularity.allow_edge_clip`
+    /// is `false`, returns [`GranularityError::CannotSatisfy`].
+    pub fn plan_for_panel<const M: usize>(
+        &self,
+        bounds: IRect,
+        granularity: PanelGranularity,
+    ) -> Result<(DamageList<M>, GranularityStats), GranularityError> {
+        if bounds.is_empty() {
+            return Err(GranularityError::EmptyBounds);
+        }
+
+        let mut planned = DamageList::<M>::with_bounds(bounds);
+        let mut stats = GranularityStats {
+            input_windows: self.len,
+            ..GranularityStats::default()
+        };
+
+        for &raw in self.as_slice() {
+            let clipped = raw.intersect(bounds);
+            if clipped.is_empty() {
+                continue;
+            }
+            let (expanded, edge_clipped) = expand_rect_for_panel(clipped, bounds, granularity)?;
+            let orig_area = rect_area(clipped);
+            let exp_area = rect_area(expanded);
+            stats.extra_pixels = stats.extra_pixels.saturating_add(exp_area.saturating_sub(orig_area));
+            if edge_clipped {
+                stats.edge_clipped_windows += 1;
+            }
+            planned.push(expanded);
+        }
+
+        stats.merged_windows = planned.len();
+        Ok((planned, stats))
+    }
+}
+
+/// Display-controller write-window alignment and size constraints for color panels.
+///
+/// Separate from e-paper plane protection (#96): this models RGB/SPI/parallel TFT
+/// controllers that require aligned origins or multiple-pixel widths/heights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct PanelGranularity {
+    /// Horizontal origin (`x0`) alignment step in pixels (relative to panel `x0`).
+    pub x_align: i32,
+    /// Vertical origin (`y0`) alignment step in pixels (relative to panel `y0`).
+    pub y_align: i32,
+    /// Width multiple in pixels.
+    pub w_multiple: i32,
+    /// Height multiple in pixels.
+    pub h_multiple: i32,
+    /// Whether edge rectangles may be clipped to `bounds` when the full aligned
+    /// multiple cannot fit inside the panel.
+    pub allow_edge_clip: bool,
+}
+
+impl Default for PanelGranularity {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl PanelGranularity {
+    /// No alignment or size-multiple constraint (1×1 pixel writes).
+    pub const NONE: Self = Self {
+        x_align: 1,
+        y_align: 1,
+        w_multiple: 1,
+        h_multiple: 1,
+        allow_edge_clip: true,
+    };
+
+    /// Creates a granularity constraint, clamping any non-positive step to `1`.
+    pub const fn new(
+        x_align: i32,
+        y_align: i32,
+        w_multiple: i32,
+        h_multiple: i32,
+        allow_edge_clip: bool,
+    ) -> Self {
+        Self {
+            x_align: if x_align < 1 { 1 } else { x_align },
+            y_align: if y_align < 1 { 1 } else { y_align },
+            w_multiple: if w_multiple < 1 { 1 } else { w_multiple },
+            h_multiple: if h_multiple < 1 { 1 } else { h_multiple },
+            allow_edge_clip,
+        }
+    }
+
+    /// Even `x0` origin (`x_align = 2`) with 4-pixel-wide writes (`w_multiple = 4`).
+    pub const fn even_x_quad_w(allow_edge_clip: bool) -> Self {
+        Self {
+            x_align: 2,
+            y_align: 1,
+            w_multiple: 4,
+            h_multiple: 1,
+            allow_edge_clip,
+        }
+    }
+
+    /// Swaps horizontal and vertical constraints for 90° / 270° rotated panels.
+    pub const fn rotated(self) -> Self {
+        Self {
+            x_align: self.y_align,
+            y_align: self.x_align,
+            w_multiple: self.h_multiple,
+            h_multiple: self.w_multiple,
+            allow_edge_clip: self.allow_edge_clip,
+        }
+    }
+}
+
+/// Error returned when a dirty rectangle cannot satisfy [`PanelGranularity`] within bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum GranularityError {
+    /// The target panel bounds are empty.
+    EmptyBounds,
+    /// Alignment/size expansion exceeds `bounds` and `allow_edge_clip` is `false`.
+    CannotSatisfy { rect: IRect, bounds: IRect },
+}
+
+/// Metrics produced by [`DamageList::plan_for_panel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct GranularityStats {
+    /// Number of dirty rectangles before granularity expansion.
+    pub input_windows: usize,
+    /// Number of dirty rectangles after expansion, clipping, and re-merge.
+    pub merged_windows: usize,
+    /// Extra pixels added by alignment/multiple expansion (after clipping to bounds).
+    pub extra_pixels: u64,
+    /// Number of rectangles that used the `allow_edge_clip` edge exception.
+    pub edge_clipped_windows: usize,
+}
+
+#[inline]
+fn rect_area(r: IRect) -> u64 {
+    (r.width() as u64).saturating_mul(r.height() as u64)
+}
+
+#[inline]
+fn align_span_to_bounds(
+    start: i32,
+    end: i32,
+    bound_start: i32,
+    bound_end: i32,
+    align: i32,
+    multiple: i32,
+    allow_edge_clip: bool,
+) -> Option<(i32, i32, bool)> {
+    let align = align.max(1);
+    let multiple = multiple.max(1);
+
+    let rel_start = start - bound_start;
+    let aligned_start = bound_start + (rel_start / align) * align;
+    let needed = end - aligned_start;
+    let rounded_len = ((needed + multiple - 1) / multiple) * multiple;
+    let aligned_end = aligned_start.saturating_add(rounded_len);
+
+    if aligned_end <= bound_end {
+        return Some((aligned_start, aligned_end, false));
+    }
+
+    // Shift start backward (keeping `align`) to try fitting `rounded_len` inside bounds.
+    let overflow = aligned_end - bound_end;
+    let shift_steps = (overflow + align - 1) / align;
+    let shifted_start = aligned_start - shift_steps * align;
+    if shifted_start >= bound_start {
+        let shifted_end = shifted_start.saturating_add(rounded_len);
+        if shifted_end <= bound_end {
+            return Some((shifted_start, shifted_end, false));
+        }
+    }
+
+    // Could not satisfy both `align` and `multiple` without overflowing bounds.
+    if allow_edge_clip {
+        Some((aligned_start.max(bound_start), bound_end, true))
+    } else {
+        None
+    }
+}
+
+fn expand_rect_for_panel(
+    rect: IRect,
+    bounds: IRect,
+    granularity: PanelGranularity,
+) -> Result<(IRect, bool), GranularityError> {
+    let (x0, x1, x_edge) = align_span_to_bounds(
+        rect.x0,
+        rect.x1,
+        bounds.x0,
+        bounds.x1,
+        granularity.x_align,
+        granularity.w_multiple,
+        granularity.allow_edge_clip,
+    )
+    .ok_or(GranularityError::CannotSatisfy { rect, bounds })?;
+
+    let (y0, y1, y_edge) = align_span_to_bounds(
+        rect.y0,
+        rect.y1,
+        bounds.y0,
+        bounds.y1,
+        granularity.y_align,
+        granularity.h_multiple,
+        granularity.allow_edge_clip,
+    )
+    .ok_or(GranularityError::CannotSatisfy { rect, bounds })?;
+
+    Ok((IRect { x0, y0, x1, y1 }, x_edge || y_edge))
 }
 
 /// Splits an `IRect` into horizontal strips that fit inside a fixed pixel buffer.
@@ -254,5 +473,102 @@ impl Iterator for PageIter {
                 y1,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn even_x_quad_w_single_rect_expansion() {
+        let bounds = IRect::new(0, 0, 100, 50);
+        let mut dmg = DamageList::<4>::with_bounds(bounds);
+        dmg.push(IRect::new(3, 10, 2, 5)); // x: 3..5 -> align x0 down to 2, w=3 -> round up to 4 -> x: 2..6
+
+        let (planned, stats) = dmg
+            .plan_for_panel::<4>(bounds, PanelGranularity::even_x_quad_w(false))
+            .unwrap();
+        assert_eq!(planned.as_slice(), &[IRect::new(2, 10, 4, 5)]);
+        assert_eq!(stats.input_windows, 1);
+        assert_eq!(stats.merged_windows, 1);
+        assert_eq!(stats.extra_pixels, (4 * 5) - (2 * 5));
+        assert_eq!(stats.edge_clipped_windows, 0);
+    }
+
+    #[test]
+    fn composite_regions_remerge_after_expansion() {
+        let bounds = IRect::new(0, 0, 100, 50);
+        let mut dmg = DamageList::<4>::with_bounds(bounds);
+        // Initially disjoint (1..3 and 5..7), but after even-x + quad-w expansion:
+        // 1..3 -> 0..4, 5..7 -> 4..8, which touch at x=4 and re-merge into 0..8.
+        dmg.push(IRect::new(1, 0, 2, 4));
+        dmg.push(IRect::new(5, 0, 2, 4));
+        assert_eq!(dmg.len(), 2);
+
+        let (planned, stats) = dmg
+            .plan_for_panel::<4>(bounds, PanelGranularity::even_x_quad_w(false))
+            .unwrap();
+        assert_eq!(planned.as_slice(), &[IRect::new(0, 0, 8, 4)]);
+        assert_eq!(stats.input_windows, 2);
+        assert_eq!(stats.merged_windows, 1);
+        assert_eq!(stats.extra_pixels, 16); // 2 windows * (16 - 8)
+    }
+
+    #[test]
+    fn last_column_shifts_or_clips_or_errors() {
+        let bounds = IRect::new(0, 0, 100, 20);
+        let mut dmg = DamageList::<4>::with_bounds(bounds);
+        dmg.push(IRect::new(99, 2, 1, 3)); // last column
+
+        // Panel width 100 >= 4, so shifting left to 96..100 satisfies even x0 + w_multiple=4.
+        let (planned, stats) = dmg
+            .plan_for_panel::<4>(bounds, PanelGranularity::even_x_quad_w(false))
+            .unwrap();
+        assert_eq!(planned.as_slice(), &[IRect::new(96, 2, 4, 3)]);
+        assert_eq!(stats.edge_clipped_windows, 0);
+        assert_eq!(stats.extra_pixels, (4 * 3) - 3);
+
+        // Tiny panel of width 3 cannot fit w_multiple=4:
+        let narrow = IRect::new(0, 0, 3, 20);
+        let mut narrow_dmg = DamageList::<4>::with_bounds(narrow);
+        narrow_dmg.push(IRect::new(2, 0, 1, 2));
+
+        let err = narrow_dmg.plan_for_panel::<4>(narrow, PanelGranularity::even_x_quad_w(false));
+        assert_eq!(
+            err,
+            Err(GranularityError::CannotSatisfy {
+                rect: IRect::new(2, 0, 1, 2),
+                bounds: narrow,
+            })
+        );
+
+        let (clipped, clip_stats) = narrow_dmg
+            .plan_for_panel::<4>(narrow, PanelGranularity::even_x_quad_w(true))
+            .unwrap();
+        assert_eq!(clipped.as_slice(), &[IRect::new(2, 0, 1, 2)]);
+        assert_eq!(clip_stats.edge_clipped_windows, 1);
+    }
+
+    #[test]
+    fn rotated_panel_granularity_applies_on_y_axis() {
+        let bounds = IRect::new(0, 0, 40, 100);
+        let mut dmg = DamageList::<4>::with_bounds(bounds);
+        dmg.push(IRect::new(5, 99, 3, 1)); // last row after 90-degree rotation
+
+        let rotated = PanelGranularity::even_x_quad_w(false).rotated();
+        let (planned, stats) = dmg.plan_for_panel::<4>(bounds, rotated).unwrap();
+        assert_eq!(planned.as_slice(), &[IRect::new(5, 96, 3, 4)]);
+        assert_eq!(stats.edge_clipped_windows, 0);
+        assert_eq!(stats.extra_pixels, 9);
+    }
+
+    #[test]
+    fn empty_bounds_returns_error() {
+        let dmg = DamageList::<4>::new();
+        assert_eq!(
+            dmg.plan_for_panel::<4>(IRect::EMPTY, PanelGranularity::NONE),
+            Err(GranularityError::EmptyBounds)
+        );
     }
 }
