@@ -452,3 +452,5 @@ pub mod compact_event;
 pub mod fat_image;
 
 pub mod ram_budget;
+
+pub mod flash_diff;
