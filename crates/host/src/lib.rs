@@ -770,3 +770,5 @@ fn adler32(data: &[u8]) -> u32 {
 pub mod trace_overhead;
 
 pub mod perfetto;
+
+pub mod a11y_driver;
