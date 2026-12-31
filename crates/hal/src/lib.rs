@@ -746,6 +746,195 @@ where
     Ok(stats)
 }
 
+/// Stage at which a recoverable streaming DMA operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum DmaFailureStage {
+    /// Failed while opening the display address window (`CASET` / `RASET` / `RAMWR`).
+    BeginWindow,
+    /// Failed while starting a strip transfer (`write_window_strip`).
+    StartTransfer,
+    /// Failed while waiting for the previous in-flight strip before starting the next strip.
+    WaitIdle,
+    /// Failed while waiting for the final in-flight strip at the end of the window.
+    FinishIdle,
+}
+
+/// Structured error returned by [`stream_strips_ping_pong_recoverable`].
+///
+/// Defines buffer ownership, DMA idle confirmation, and the affected display region that must be
+/// re-invalidated before drawing the next frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DmaStreamError<E> {
+    /// Stage where the failure occurred.
+    pub stage: DmaFailureStage,
+    /// Underlying driver or bus error.
+    pub error: E,
+    /// Display region that must be re-invalidated and redrawn after recovery.
+    pub invalid_region: IRect,
+    /// `true` when no DMA transfer is known to remain in flight and ping-pong buffers may be
+    /// safely reused immediately; `false` when the caller must confirm `wait_dma_idle()` succeeds
+    /// before touching or reusing the in-flight buffer.
+    pub dma_idle_confirmed: bool,
+}
+
+impl<E> DmaStreamError<E> {
+    /// Returns `true` when ping-pong buffers are safe to reuse immediately.
+    #[inline]
+    pub const fn can_reuse_buffers(&self) -> bool {
+        self.dma_idle_confirmed
+    }
+}
+
+/// Streams a single dirty `rect` over a [`StreamingDisplaySink`] with explicit failure metadata.
+///
+/// Identical to [`stream_strips_ping_pong`] on the normal path (zero heap allocation, no extra
+/// full-screen flush, no retries). On error, returns a [`DmaStreamError`] identifying the failed
+/// stage, whether DMA idle is confirmed (buffer reuse safety), and the region to re-invalidate.
+pub fn stream_strips_ping_pong_recoverable<S, F>(
+    sink: &mut S,
+    rect: IRect,
+    buf_a: &mut [Rgb565],
+    buf_b: &mut [Rgb565],
+    mut render_strip: F,
+) -> Result<StreamWindowStats, DmaStreamError<S::Error>>
+where
+    S: StreamingDisplaySink,
+    F: FnMut(IRect, &mut [Rgb565]),
+{
+    let budget = buf_a.len().min(buf_b.len());
+    let clipped = rect.intersect(sink.bounds());
+    if clipped.is_empty() {
+        return Ok(StreamWindowStats::default());
+    }
+    let width = clipped.width() as usize;
+    let height = clipped.height() as usize;
+    if budget < width {
+        return Ok(StreamWindowStats::default());
+    }
+
+    let opened = sink.begin_window(clipped).map_err(|error| DmaStreamError {
+        stage: DmaFailureStage::BeginWindow,
+        error,
+        invalid_region: clipped,
+        dma_idle_confirmed: true,
+    })?;
+    if opened.is_empty() {
+        return Ok(StreamWindowStats::default());
+    }
+
+    let chunk_rows = adaptive_chunk_rows(budget, width, height);
+    let mut stats = StreamWindowStats {
+        clipped: opened,
+        ..StreamWindowStats::default()
+    };
+
+    let mut use_b = false;
+    let mut dma_in_flight = false;
+    let mut in_flight_rect: Option<IRect> = None;
+    let mut y = opened.y0;
+
+    while y < opened.y1 {
+        let rows = chunk_rows.min((opened.y1 - y) as usize);
+        let pixel_count = width * rows;
+        let stripe = IRect::new(opened.x0, y, opened.width(), rows as i32);
+        let remaining = IRect::new(opened.x0, y, opened.width(), opened.y1 - y);
+
+        let dispatch = if use_b {
+            render_strip(stripe, &mut buf_b[..pixel_count]);
+            if dma_in_flight {
+                stats.overlapped_strips += 1;
+                if let Err(error) = sink.wait_dma_idle() {
+                    let invalid_region = match in_flight_rect {
+                        Some(r) => r.union(remaining),
+                        None => remaining,
+                    };
+                    return Err(DmaStreamError {
+                        stage: DmaFailureStage::WaitIdle,
+                        error,
+                        invalid_region,
+                        dma_idle_confirmed: false,
+                    });
+                }
+            }
+            match sink.write_window_strip(&buf_b[..pixel_count]) {
+                Ok(d) => d,
+                Err(error) => {
+                    return Err(DmaStreamError {
+                        stage: DmaFailureStage::StartTransfer,
+                        error,
+                        invalid_region: remaining,
+                        dma_idle_confirmed: true,
+                    });
+                }
+            }
+        } else {
+            render_strip(stripe, &mut buf_a[..pixel_count]);
+            if dma_in_flight {
+                stats.overlapped_strips += 1;
+                if let Err(error) = sink.wait_dma_idle() {
+                    let invalid_region = match in_flight_rect {
+                        Some(r) => r.union(remaining),
+                        None => remaining,
+                    };
+                    return Err(DmaStreamError {
+                        stage: DmaFailureStage::WaitIdle,
+                        error,
+                        invalid_region,
+                        dma_idle_confirmed: false,
+                    });
+                }
+            }
+            match sink.write_window_strip(&buf_a[..pixel_count]) {
+                Ok(d) => d,
+                Err(error) => {
+                    return Err(DmaStreamError {
+                        stage: DmaFailureStage::StartTransfer,
+                        error,
+                        invalid_region: remaining,
+                        dma_idle_confirmed: true,
+                    });
+                }
+            }
+        };
+
+        stats.strips += 1;
+        stats.pixels += pixel_count as u32;
+        match dispatch {
+            DmaDispatch::Empty => {
+                dma_in_flight = false;
+                in_flight_rect = None;
+            }
+            DmaDispatch::DirectFifo => {
+                stats.direct_fifo_strips += 1;
+                dma_in_flight = false;
+                in_flight_rect = None;
+            }
+            DmaDispatch::AsyncDma => {
+                stats.dma_strips += 1;
+                dma_in_flight = true;
+                in_flight_rect = Some(stripe);
+                use_b = !use_b;
+            }
+        }
+        y += rows as i32;
+    }
+
+    if dma_in_flight
+        && let Err(error) = sink.wait_dma_idle()
+    {
+        return Err(DmaStreamError {
+            stage: DmaFailureStage::FinishIdle,
+            error,
+            invalid_region: in_flight_rect.unwrap_or(opened),
+            dma_idle_confirmed: false,
+        });
+    }
+
+    Ok(stats)
+}
+
 /// Streams all dirty rectangles in `damage` over a [`StreamingDisplaySink`], issuing only ONE
 /// `CASET + RASET + RAMWR` window per dirty rectangle and overlapping CPU rendering with DMA.
 pub fn stream_damage_ping_pong<const N: usize, S, F>(
