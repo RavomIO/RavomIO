@@ -703,3 +703,5 @@ pub mod fat_image;
 pub mod ram_budget;
 
 pub mod flash_diff;
+
+pub mod snapshot;
