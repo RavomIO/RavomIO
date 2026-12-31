@@ -1,3 +1,4 @@
+mod cleanup;
 mod log_filter;
 mod monitor_log;
 mod monitor;
