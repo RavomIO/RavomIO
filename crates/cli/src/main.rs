@@ -1,3 +1,4 @@
+mod clean;
 mod terminal;
 mod timings;
 
@@ -119,7 +120,20 @@ enum Action {
     },
     /// 清理 Cargo 构建产物（保留工程源码）
     #[command(visible_alias = "c")]
-    Clean,
+    Clean {
+        /// 仅预览待清理路径、归属与空间估算，不删除任何文件
+        #[arg(long)]
+        dry_run: bool,
+        /// 确认清理共享 target 或符号链接目标等跨工程构建目录
+        #[arg(long)]
+        allow_shared: bool,
+        /// 仅清理指定包产物（对应 `cargo clean -p <pkg>`）
+        #[arg(short = 'p', long)]
+        package: Option<String>,
+        /// 以 JSON 格式输出清理计划
+        #[arg(long)]
+        json: bool,
+    },
     /// 检查主机工具链与编译目标（不会自动安装或修改系统）
     Doctor {
         /// 以带版本号的 JSON 文档输出检查结果
@@ -901,9 +915,55 @@ fn run_cli() -> Result<()> {
                     .arg(baud.unwrap_or(project.monitor_baud).to_string()),
             )
         }
-        Action::Clean => {
+        Action::Clean {
+            dry_run,
+            allow_shared,
+            package,
+            json,
+        } => {
             load_project_guided()?;
-            execute(Command::new("cargo").arg("clean"))
+            let project_root = env::current_dir().context("无法获取当前工作目录")?;
+            let cargo_target_dir = env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+            let plan = clean::inspect_clean_plan(
+                &project_root,
+                cargo_target_dir.as_deref(),
+                package,
+                dry_run,
+            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&plan).context("序列化清理计划失败")?
+                );
+            } else {
+                clean::print_clean_plan(&plan);
+            }
+            if plan.dry_run {
+                return Ok(());
+            }
+            if !plan.exists {
+                if !json {
+                    println!("构建目录不存在，无需清理。");
+                }
+                return Ok(());
+            }
+            if plan.requires_confirmation() && !allow_shared {
+                return Err(GuidedError {
+                    summary: "检测到共享或外部构建目录，已阻止整目录清理".to_string(),
+                    details: vec![
+                        format!("目标路径：{}", plan.target_path.display()),
+                        format!("归属：{}", plan.ownership.label()),
+                    ],
+                    hint: Some("请先用 `mio clean --dry-run` 预览；确认整目录清理请加 `--allow-shared`，或用 `-p <pkg>` 仅清理指定包。".to_string()),
+                }
+                .into());
+            }
+            let mut cmd = Command::new("cargo");
+            cmd.arg("clean");
+            if let Some(pkg) = plan.package {
+                cmd.arg("-p").arg(pkg);
+            }
+            execute(&mut cmd)
         }
     }
 }
