@@ -19,7 +19,9 @@
 
 #![no_std]
 
+pub mod feedback;
 pub mod runtime;
+pub use feedback::GpioFeedback;
 
 use core::convert::Infallible;
 use core::fmt;
