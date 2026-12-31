@@ -1,3 +1,4 @@
+mod device;
 mod terminal;
 mod timings;
 
@@ -310,20 +311,27 @@ fn build_firmware(release: bool, catcat: bool, inherit_stderr: bool) -> std::res
     Ok(images.remove(0))
 }
 
-fn device(action: &str, port: Option<String>) -> Command {
+fn resolve_port(explicit: Option<String>) -> Result<String> {
+    device::resolve_target_port(
+        explicit,
+        terminal::is_interactive(),
+        &device::SystemEnumerator,
+        terminal::prompt_select,
+    )
+}
+
+fn device(action: &str, port: &str) -> Command {
     let mut cmd = Command::new("espflash");
-    cmd.args([action, "--chip", "esp32c3"]);
-    if let Some(p) = port {
-        cmd.arg("--port").arg(p);
-    }
+    cmd.args([action, "--chip", "esp32c3", "--port", port]);
     cmd
 }
 
 fn upload(opts: Upload, monitor: bool) -> Result<()> {
     let project = load_project_guided()?;
+    let port = resolve_port(opts.port)?;
     let image = build_firmware(opts.release, opts.catcat, true)
         .map_err(|e| anyhow!("{}", e.message()))?;
-    let mut cmd = device("flash", opts.port);
+    let mut cmd = device("flash", &port);
     if monitor {
         cmd.args(["--monitor", "--monitor-baud"])
             .arg(project.monitor_baud.to_string());
@@ -378,6 +386,32 @@ fn run_with_timings(
             return Err(err);
         }
     };
+    let port = match resolve_port(opts.port.clone()) {
+        Ok(p) => p,
+        Err(err) => {
+            let cli_ms = cli_start.elapsed().as_millis() as u64;
+            let report = timings::build_report(timings::TimingsInput {
+                board: Some(project.board),
+                target: TARGET,
+                profile,
+                catcat: opts.catcat,
+                total_ms: total_start.elapsed().as_millis() as u64,
+                cli_ms: Some(cli_ms),
+                cli_failed: true,
+                build_ms: None,
+                build_failed: false,
+                flash_ms: None,
+                flash_failed: false,
+                boot: timings::BootOutcome::Skipped,
+                error: Some(format!("{err:#}")),
+            });
+            emit_timings_report(&report, json)?;
+            if json {
+                bail!(SilentExit);
+            }
+            return Err(err);
+        }
+    };
     let cli_ms = Some(cli_start.elapsed().as_millis() as u64);
 
     let build_start = Instant::now();
@@ -411,7 +445,7 @@ fn run_with_timings(
     let build_ms = Some(build_start.elapsed().as_millis() as u64);
 
     let flash_start = Instant::now();
-    let mut flash_cmd = device("flash", opts.port.clone());
+    let mut flash_cmd = device("flash", &port);
     flash_cmd.arg(&image);
     let flash_res = if json {
         flash_cmd
@@ -457,7 +491,7 @@ fn run_with_timings(
         return Err(err);
     }
 
-    let mut monitor_cmd = device("monitor", opts.port);
+    let mut monitor_cmd = device("monitor", &port);
     monitor_cmd
         .arg("--monitor-baud")
         .arg(project.monitor_baud.to_string());
@@ -895,8 +929,9 @@ fn run_cli() -> Result<()> {
         }
         Action::Monitor { port, baud } => {
             let project = load_project_guided()?;
+            let port = resolve_port(port)?;
             execute(
-                device("monitor", port)
+                device("monitor", &port)
                     .arg("--monitor-baud")
                     .arg(baud.unwrap_or(project.monitor_baud).to_string()),
             )

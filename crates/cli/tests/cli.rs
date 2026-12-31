@@ -146,6 +146,7 @@ fn failed_build_never_flashes() {
     assert!(
         !mio(&project)
             .env("PATH", p)
+            .env("MIO_SERIAL_PORTS", "/dev/ttyUSB0")
             .arg("r")
             .output()
             .unwrap()
@@ -548,6 +549,7 @@ exit 1
 
     let human = mio(&proj)
         .env("PATH", format!("{}:/bin:/usr/bin", bin_dir.display()))
+        .env("MIO_SERIAL_PORTS", "/dev/ttyUSB0")
         .args(["run", "--timings"])
         .output()
         .unwrap();
@@ -575,6 +577,7 @@ exit 1
 
     let json_out = mio(&proj)
         .env("PATH", format!("{}:/bin:/usr/bin", bin_dir.display()))
+        .env("MIO_SERIAL_PORTS", "/dev/ttyUSB0")
         .args(["run", "--timings", "--json"])
         .output()
         .unwrap();
@@ -646,6 +649,7 @@ exit 1
 
     let out = mio(&proj)
         .env("PATH", format!("{}:/bin:/usr/bin", bin_dir.display()))
+        .env("MIO_SERIAL_PORTS", "/dev/ttyUSB0")
         .args(["run", "--timings", "--timings-timeout", "1", "--json"])
         .output()
         .unwrap();
@@ -661,4 +665,83 @@ exit 1
         .unwrap();
     assert_eq!(boot["status"], "timeout");
     assert!(boot.get("duration_ms").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn flash_target_resolution_prevents_ambiguous_writes_and_retries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = tempfile::tempdir().unwrap();
+    let bin_dir = d.path().join("fakebin");
+    fs::create_dir(&bin_dir).unwrap();
+
+    assert!(mio(d.path()).args(["new", "app"]).status().unwrap().success());
+    let proj = d.path().join("app");
+    let fake_elf = proj.join("target-elf-bin");
+    fs::write(&fake_elf, b"\x7fELF").unwrap();
+    let log_file = proj.join("espflash.log");
+
+    let cargo_script = format!(
+        "#!/bin/sh\nprintf '%s\\n' '{{\"reason\":\"compiler-artifact\",\"package_id\":\"app 0.1.0\",\"manifest_path\":\"/tmp/Cargo.toml\",\"target\":{{\"kind\":[\"bin\"],\"crate_types\":[\"bin\"],\"name\":\"app\",\"src_path\":\"/tmp/main.rs\",\"edition\":\"2024\",\"doc\":true,\"doctest\":false,\"test\":true}},\"profile\":{{\"opt_level\":\"0\",\"debuginfo\":2,\"debug_assertions\":true,\"overflow_checks\":true,\"test\":false}},\"features\":[],\"filenames\":[\"{elf}\"],\"executable\":\"{elf}\",\"fresh\":false}}'\n",
+        elf = fake_elf.display()
+    );
+    let espflash_script = format!(
+        "#!/bin/sh\necho \"$*\" >> \"{log}\"\nif [ \"${{FAIL_ESPFLASH:-0}}\" = \"1\" ]; then\n  echo \"port unavailable\" >&2\n  exit 1\nfi\nexit 0\n",
+        log = log_file.display()
+    );
+    for (name, script) in [("cargo", cargo_script.as_str()), ("espflash", espflash_script.as_str())] {
+        let p = bin_dir.join(name);
+        fs::write(&p, script).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_env = format!("{}:/bin:/usr/bin", bin_dir.display());
+
+    // 0 devices: fails with zero espflash calls
+    let out = mio(&proj)
+        .env("PATH", &path_env)
+        .env("MIO_SERIAL_PORTS", "")
+        .arg("flash")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!log_file.exists(), "espflash must not be called when 0 ports exist");
+
+    // 2 devices in non-interactive mode: fails with zero espflash calls
+    let out = mio(&proj)
+        .env("PATH", &path_env)
+        .env("MIO_SERIAL_PORTS", "/dev/ttyUSB0,/dev/ttyUSB1")
+        .arg("flash")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!log_file.exists(), "espflash must not be called on ambiguous ports");
+
+    // 1 device: succeeds and calls espflash exactly once with that port
+    let out = mio(&proj)
+        .env("PATH", &path_env)
+        .env("MIO_SERIAL_PORTS", "/dev/ttyUSB0")
+        .arg("flash")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let log = fs::read_to_string(&log_file).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("--port /dev/ttyUSB0"), "unexpected args: {}", lines[0]);
+
+    // Explicit failing port with multiple devices: called exactly once, never tries next board
+    fs::remove_file(&log_file).unwrap();
+    let out = mio(&proj)
+        .env("PATH", &path_env)
+        .env("MIO_SERIAL_PORTS", "/dev/ttyUSB0,/dev/ttyUSB1")
+        .env("FAIL_ESPFLASH", "1")
+        .args(["flash", "--port", "/dev/ttyBAD"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let log = fs::read_to_string(&log_file).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 1, "must not retry or fall back to another port");
+    assert!(lines[0].contains("--port /dev/ttyBAD"), "unexpected args: {}", lines[0]);
 }
