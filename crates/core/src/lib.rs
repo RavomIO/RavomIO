@@ -442,3 +442,5 @@ pub mod gfx_deps;
 pub mod config_commit;
 
 pub mod multi_image;
+
+pub mod hw_test_plan;
