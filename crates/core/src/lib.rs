@@ -705,3 +705,5 @@ pub mod ram_budget;
 pub mod flash_diff;
 
 pub mod snapshot;
+
+pub mod template_check;
