@@ -775,3 +775,6 @@ pub mod a11y_driver;
 
 mod tests {
     use super::*;
+
+pub mod visibility;
+pub use visibility::{PresentPlan, VisibilityController, VisibilityMetrics, VisibilityState};
