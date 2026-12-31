@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "command": "build",
+  "status": "error",
+  "board": "esp32-c3-devkitm-1",
+  "target": "riscv32imc-unknown-none-elf",
+  "profile": "release",
+  "catcat": true,
+  "stage": "build",
+  "error": "cargo build failed with exit code 101"
+}

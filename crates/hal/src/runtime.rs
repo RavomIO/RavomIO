@@ -761,4 +761,310 @@ mod tests {
             (FrameMode::Idle, 20_000)
         );
     }
+
+    #[test]
+    fn strip_yield_bounds_slice_and_preserves_window_without_gaps_or_dups() {
+        let mut state = StripYieldState::new(0, 240, 12, 2);
+        let mut covered = [false; 240];
+        let mut yields = 0u32;
+        let mut windows = 0u32;
+        let mut total_strips = 0u32;
+
+        loop {
+            match state.next_step(false) {
+                StripStepResult::Continue {
+                    y,
+                    rows,
+                    open_window,
+                } => {
+                    if open_window {
+                        windows += 1;
+                    }
+                    total_strips += 1;
+                    for row in y..y + rows {
+                        assert!(!covered[row as usize], "duplicate row {row}");
+                        covered[row as usize] = true;
+                    }
+                }
+                StripStepResult::Yield {
+                    next_row,
+                    window_remaining,
+                } => {
+                    yields += 1;
+                    assert_eq!(next_row + window_remaining, 240);
+                }
+                StripStepResult::Complete {
+                    windows: w,
+                    strips: s,
+                    yields: y,
+                } => {
+                    assert_eq!(w, windows);
+                    assert_eq!(s, total_strips);
+                    assert_eq!(y, yields);
+                    break;
+                }
+            }
+        }
+
+        assert!(covered.iter().all(|&c| c), "missing row in flush");
+        assert_eq!(windows, 1);
+        assert_eq!(total_strips, 20);
+        assert_eq!(yields, 9);
+    }
+
+    #[test]
+    fn strip_yield_never_pauses_while_resource_held() {
+        let mut state = StripYieldState::new(10, 30, 10, 1);
+        let step1 = state.next_step(false);
+        assert_eq!(
+            step1,
+            StripStepResult::Continue {
+                y: 10,
+                rows: 10,
+                open_window: true,
+            }
+        );
+
+        // Slice budget (1) is reached, but a non-yieldable resource is held.
+        let step2 = state.next_step(true);
+        assert_eq!(
+            step2,
+            StripStepResult::Continue {
+                y: 20,
+                rows: 10,
+                open_window: false,
+            }
+        );
+
+        // Resource released: now it yields before the final strip.
+        let step3 = state.next_step(false);
+        assert_eq!(
+            step3,
+            StripStepResult::Yield {
+                next_row: 30,
+                window_remaining: 10,
+            }
+        );
+    }
+
+    #[test]
+    fn strip_yield_compares_background_comm_service_gap_and_extra_windows() {
+        // Host simulation: 240 rows, 12-row strips (20 strips).
+        // Each strip takes 1_000 us; background comm task needs service at each yield point.
+        fn simulate(max_strips_per_slice: u16, reopen_on_yield: bool) -> (u64, u64, u32) {
+            let mut state = StripYieldState::new(0, 240, 12, max_strips_per_slice);
+            let mut now = 0u64;
+            let mut last_comm = 0u64;
+            let mut max_gap = 0u64;
+            let mut covered = [false; 240];
+
+            let windows = loop {
+                match state.next_step(false) {
+                    StripStepResult::Continue { y, rows, .. } => {
+                        for row in y..y + rows {
+                            assert!(!covered[row as usize], "duplicate row {row}");
+                            covered[row as usize] = true;
+                        }
+                        now += 1_000;
+                    }
+                    StripStepResult::Yield { .. } => {
+                        let gap = now - last_comm;
+                        if gap > max_gap {
+                            max_gap = gap;
+                        }
+                        // Background comm task executes (100 us).
+                        now += 100;
+                        last_comm = now;
+                        if reopen_on_yield {
+                            state.reopen_window();
+                        }
+                    }
+                    StripStepResult::Complete { windows, .. } => {
+                        let gap = now - last_comm;
+                        if gap > max_gap {
+                            max_gap = gap;
+                        }
+                        break windows;
+                    }
+                }
+            };
+
+            assert!(covered.iter().all(|&c| c));
+            (max_gap, now, windows)
+        }
+
+        let (unyielded_gap, unyielded_time, unyielded_windows) = simulate(u16::MAX, false);
+        let (yielded_gap, yielded_time, yielded_windows) = simulate(2, false);
+        let (reopen_gap, _reopen_time, reopen_windows) = simulate(2, true);
+
+        assert_eq!(unyielded_gap, 20_000);
+        assert_eq!(unyielded_time, 20_000);
+        assert_eq!(unyielded_windows, 1);
+
+        assert_eq!(yielded_gap, 2_000);
+        assert_eq!(yielded_time, 20_900);
+        assert_eq!(yielded_windows, 1);
+
+        assert_eq!(reopen_gap, 2_000);
+        assert_eq!(reopen_windows, 10);
+    }
+}
+
+/// Result of advancing a [`StripYieldState`] by one bounded step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum StripStepResult {
+    /// Proceed to render and transmit rows `y..y + rows`.
+    ///
+    /// When `open_window` is `true`, the caller should open the display address window before
+    /// sending this strip.
+    Continue {
+        /// Starting row index for this strip.
+        y: u16,
+        /// Number of rows to process in this strip (`>= 1`).
+        rows: u16,
+        /// Whether the display window must be opened before writing pixels.
+        open_window: bool,
+    },
+    /// Slice budget reached and no non-yieldable resource is held.
+    ///
+    /// The caller should yield to background tasks (e.g. BLE/USB/comm) and call
+    /// [`StripYieldState::next_step`] again later to resume from `next_row`.
+    Yield {
+        /// Next row that will be processed upon resume.
+        next_row: u16,
+        /// Remaining rows left in the current window.
+        window_remaining: u16,
+    },
+    /// All rows in the window have been processed with zero duplicates and zero gaps.
+    Complete {
+        /// Total number of display windows opened.
+        windows: u32,
+        /// Total number of strips emitted.
+        strips: u32,
+        /// Total number of cooperative yields performed.
+        yields: u32,
+    },
+}
+
+/// Resumable, bounded strip-by-strip flush state machine with cooperative yield points.
+///
+/// Splits a long full-page or tall-window redraw into bounded slices of at most
+/// `max_strips_per_slice` strips. When a yield point is reached, window ownership state and the
+/// current strip row progress are preserved. If a non-yieldable resource (such as an active bus
+/// transaction or DMA transfer) is currently held (`resource_held == true`), yielding is deferred
+/// until the resource is released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct StripYieldState {
+    window_y: u16,
+    window_height: u16,
+    next_row: u16,
+    chunk_rows: u16,
+    max_strips_per_slice: u16,
+    strips_in_slice: u16,
+    window_open: bool,
+    total_windows: u32,
+    total_strips: u32,
+    yields: u32,
+}
+
+impl StripYieldState {
+    /// Creates a new resumable strip-yield tracker for rows `window_y..window_y + window_height`.
+    ///
+    /// `chunk_rows` and `max_strips_per_slice` are clamped to at least `1` to guarantee forward
+    /// progress.
+    #[inline]
+    pub const fn new(
+        window_y: u16,
+        window_height: u16,
+        chunk_rows: u16,
+        max_strips_per_slice: u16,
+    ) -> Self {
+        Self {
+            window_y,
+            window_height,
+            next_row: window_y,
+            chunk_rows: if chunk_rows == 0 { 1 } else { chunk_rows },
+            max_strips_per_slice: if max_strips_per_slice == 0 {
+                1
+            } else {
+                max_strips_per_slice
+            },
+            strips_in_slice: 0,
+            window_open: false,
+            total_windows: 0,
+            total_strips: 0,
+            yields: 0,
+        }
+    }
+
+    /// Marks the current display window as closed so the next [`StripStepResult::Continue`]
+    /// requests `open_window: true`.
+    ///
+    /// Use this only when the platform bus cannot keep a window open across a cooperative yield.
+    #[inline]
+    pub fn reopen_window(&mut self) {
+        self.window_open = false;
+    }
+
+    /// Returns the next row that has not yet been emitted.
+    #[inline]
+    pub const fn next_row(&self) -> u16 {
+        self.next_row
+    }
+
+    /// Returns `true` if a display window is currently open.
+    #[inline]
+    pub const fn is_window_open(&self) -> bool {
+        self.window_open
+    }
+
+    /// Advances the flush by one bounded step.
+    ///
+    /// Pass `resource_held = true` while holding a resource that must not be held across a
+    /// cooperative yield point (e.g. an active SPI/DMA transaction); in that case this method
+    /// will defer yielding and return [`StripStepResult::Continue`] instead.
+    pub fn next_step(&mut self, resource_held: bool) -> StripStepResult {
+        let window_end = self.window_y.saturating_add(self.window_height);
+        if self.next_row >= window_end {
+            return StripStepResult::Complete {
+                windows: self.total_windows,
+                strips: self.total_strips,
+                yields: self.yields,
+            };
+        }
+
+        if self.strips_in_slice >= self.max_strips_per_slice && !resource_held {
+            self.strips_in_slice = 0;
+            self.yields = self.yields.saturating_add(1);
+            return StripStepResult::Yield {
+                next_row: self.next_row,
+                window_remaining: window_end.saturating_sub(self.next_row),
+            };
+        }
+
+        let remaining = window_end.saturating_sub(self.next_row);
+        let rows = if self.chunk_rows < remaining {
+            self.chunk_rows
+        } else {
+            remaining
+        };
+        let y = self.next_row;
+        let open_window = !self.window_open;
+        if open_window {
+            self.window_open = true;
+            self.total_windows = self.total_windows.saturating_add(1);
+        }
+
+        self.next_row = self.next_row.saturating_add(rows);
+        self.strips_in_slice = self.strips_in_slice.saturating_add(1);
+        self.total_strips = self.total_strips.saturating_add(1);
+
+        StripStepResult::Continue {
+            y,
+            rows,
+            open_window,
+        }
+    }
 }

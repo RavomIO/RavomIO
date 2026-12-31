@@ -19,7 +19,53 @@
 
 #![no_std]
 
+pub mod dcache;
+pub mod dma_bounce;
+pub mod dma2d;
+pub mod rgb_vsync;
+pub mod flush;
+pub mod flush_wait;
+pub mod pm;
+pub mod suspend_rollback;
+pub mod retention;
+pub mod stack_hwm;
+pub mod timebase;
+pub mod input_sync;
+pub mod msg;
+pub mod workqueue;
+pub mod log_ratelimit;
+pub mod feedback;
+pub use feedback::GpioFeedback;
+pub mod spi_gap_prof;
+pub mod pwm;
+pub mod input_filter;
+pub mod battery;
+pub mod uart;
+pub mod periodic;
+pub mod pm_lock_audit;
+pub mod wake;
+pub mod heap_probe;
+pub mod boot;
+pub mod vscroll;
+pub mod spi_arbiter;
+pub mod panel_sleep;
+pub mod time;
+pub mod te;
+pub mod epd;
+pub mod epd_temp_zone;
+pub mod epd_window_align;
+pub mod epd_refresh_policy;
+
+pub mod isr_queue;
 pub mod runtime;
+pub mod oneshot_alarm;
+pub mod sleep_depth;
+pub mod watchdog_progress;
+pub mod wakeup_handoff;
+pub mod present_coalesce;
+pub mod backlight_curve;
+pub mod idle_deadline;
+pub mod spi_clock;
 
 use core::convert::Infallible;
 use core::fmt;
@@ -163,6 +209,11 @@ pub const fn adaptive_chunk_rows(
 /// Encodes `Rgb565` pixels into big-endian SPI wire bytes (`[hi, lo]`) inside `out`.
 ///
 /// Packs `min(pixels.len(), out.len() / 2)` pixels and returns the number of bytes written.
+///
+/// # Contract
+/// - Reads `pixels` in host order without mutating the source slice, so callers may safely
+///   reuse `pixels` across consecutive frames without risking double byte-swapping.
+/// - On odd-length `out`, the trailing byte is left untouched and only whole pixels are written.
 #[inline]
 pub fn encode_rgb565_be(pixels: &[Rgb565], out: &mut [u8]) -> usize {
     let (chunks, _) = out.as_chunks_mut::<2>();
@@ -174,6 +225,14 @@ pub fn encode_rgb565_be(pixels: &[Rgb565], out: &mut [u8]) -> usize {
 }
 
 /// Byte-swaps `Rgb565` pixels in place between host little-endian and big-endian SPI wire order.
+///
+/// # Contract
+/// - This operation is an involution (applying it twice restores the original values).
+/// - Callers that swap a buffer in place before handing it to a raw transport must track its
+///   endianness state across both success and error returns to avoid double-swapping on reuse.
+/// - High-level streaming helpers (`St7789Dma::write_pixels_dma`, `St7789Dma::write_dma_strip`)
+///   encode via [`encode_rgb565_be`] into a separate staging/FIFO buffer and never call this
+///   function on the caller's pixel slice.
 #[inline]
 pub fn swap_rgb565_be_in_place(pixels: &mut [Rgb565]) {
     for px in pixels {
@@ -247,6 +306,62 @@ pub struct StreamWindowStats {
     pub overlapped_strips: u32,
 }
 
+/// Supported ST7789 display rotation modes derived from `MADCTL` (`MY`, `MX`, `MV`) bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PanelRotation {
+    /// `0°` (`MY=0, MX=0, MV=0`, `madctl & 0xE0 == 0x00`).
+    Deg0,
+    /// `90°` (`MY=0, MX=1, MV=1`, `madctl & 0xE0 == 0x60`).
+    Deg90,
+    /// `180°` (`MY=1, MX=1, MV=0`, `madctl & 0xE0 == 0xC0`).
+    Deg180,
+    /// `270°` (`MY=1, MX=0, MV=1`, `madctl & 0xE0 == 0xA0`).
+    Deg270,
+}
+
+/// Diagnostic error returned when a `MADCTL` byte encodes an unsupported rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct UnsupportedRotation {
+    /// Full `MADCTL` (`0x36`) value that could not be mapped to a [`PanelRotation`].
+    pub madctl: u8,
+}
+
+impl PanelRotation {
+    /// Mask of the ST7789 `MADCTL` rotation bits (`MY | MX | MV`).
+    pub const MADCTL_MASK: u8 = 0xE0;
+
+    /// Parses the rotation bits (`MY`, `MX`, `MV`) of a `MADCTL` (`0x36`) register value.
+    #[inline]
+    pub const fn from_madctl(madctl: u8) -> Result<Self, UnsupportedRotation> {
+        match madctl & Self::MADCTL_MASK {
+            0x00 => Ok(Self::Deg0),
+            0x60 => Ok(Self::Deg90),
+            0xC0 => Ok(Self::Deg180),
+            0xA0 => Ok(Self::Deg270),
+            _ => Err(UnsupportedRotation { madctl }),
+        }
+    }
+
+    /// Returns the `MY | MX | MV` bits corresponding to this rotation.
+    #[inline]
+    pub const fn madctl_bits(self) -> u8 {
+        match self {
+            Self::Deg0 => 0x00,
+            Self::Deg90 => 0x60,
+            Self::Deg180 => 0xC0,
+            Self::Deg270 => 0xA0,
+        }
+    }
+
+    /// Returns `true` when `X` and `Y` axes are swapped (`90°` / `270°`).
+    #[inline]
+    pub const fn swaps_axes(self) -> bool {
+        matches!(self, Self::Deg90 | Self::Deg270)
+    }
+}
+
 /// Panel geometry, GRAM offset, and orientation settings for [`St7789`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -314,6 +429,47 @@ impl St7789Config {
             return 0;
         }
         adaptive_chunk_rows(buf_pixels, clipped.width() as usize, clipped.height() as usize)
+    }
+
+    /// Parses [`PanelRotation`] from `self.madctl`.
+    #[inline]
+    pub const fn rotation(self) -> Result<PanelRotation, UnsupportedRotation> {
+        PanelRotation::from_madctl(self.madctl)
+    }
+
+    /// Maps a logical display/UI coordinate `(x, y)` to the unrotated physical panel coordinate.
+    #[inline]
+    pub const fn logical_to_panel(self, x: i32, y: i32) -> Result<(i32, i32), UnsupportedRotation> {
+        match self.rotation() {
+            Ok(PanelRotation::Deg0) => Ok((x, y)),
+            Ok(PanelRotation::Deg90) => Ok((self.height - 1 - y, x)),
+            Ok(PanelRotation::Deg180) => Ok((self.width - 1 - x, self.height - 1 - y)),
+            Ok(PanelRotation::Deg270) => Ok((y, self.width - 1 - x)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Maps an unrotated physical panel/touch coordinate `(px, py)` back to logical coordinates.
+    #[inline]
+    pub const fn panel_to_logical(self, px: i32, py: i32) -> Result<(i32, i32), UnsupportedRotation> {
+        match self.rotation() {
+            Ok(PanelRotation::Deg0) => Ok((px, py)),
+            Ok(PanelRotation::Deg90) => Ok((py, self.height - 1 - px)),
+            Ok(PanelRotation::Deg180) => Ok((self.width - 1 - px, self.height - 1 - py)),
+            Ok(PanelRotation::Deg270) => Ok((self.width - 1 - py, px)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Maps a logical rectangle to the inclusive `(xs, ys, xe, ye)` ST7789 GRAM window
+    /// after applying `x_offset` / `y_offset`, matching `CASET`/`RASET` addressing.
+    #[inline]
+    pub const fn window_to_gram(self, rect: IRect) -> (u16, u16, u16, u16) {
+        let xs = (rect.x0 as u16).saturating_add(self.x_offset);
+        let xe = ((rect.x1 - 1) as u16).saturating_add(self.x_offset);
+        let ys = (rect.y0 as u16).saturating_add(self.y_offset);
+        let ye = ((rect.y1 - 1) as u16).saturating_add(self.y_offset);
+        (xs, ys, xe, ye)
     }
 }
 
@@ -739,6 +895,195 @@ where
 
     if dma_in_flight {
         sink.wait_dma_idle()?;
+    }
+
+    Ok(stats)
+}
+
+/// Stage at which a recoverable streaming DMA operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum DmaFailureStage {
+    /// Failed while opening the display address window (`CASET` / `RASET` / `RAMWR`).
+    BeginWindow,
+    /// Failed while starting a strip transfer (`write_window_strip`).
+    StartTransfer,
+    /// Failed while waiting for the previous in-flight strip before starting the next strip.
+    WaitIdle,
+    /// Failed while waiting for the final in-flight strip at the end of the window.
+    FinishIdle,
+}
+
+/// Structured error returned by [`stream_strips_ping_pong_recoverable`].
+///
+/// Defines buffer ownership, DMA idle confirmation, and the affected display region that must be
+/// re-invalidated before drawing the next frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DmaStreamError<E> {
+    /// Stage where the failure occurred.
+    pub stage: DmaFailureStage,
+    /// Underlying driver or bus error.
+    pub error: E,
+    /// Display region that must be re-invalidated and redrawn after recovery.
+    pub invalid_region: IRect,
+    /// `true` when no DMA transfer is known to remain in flight and ping-pong buffers may be
+    /// safely reused immediately; `false` when the caller must confirm `wait_dma_idle()` succeeds
+    /// before touching or reusing the in-flight buffer.
+    pub dma_idle_confirmed: bool,
+}
+
+impl<E> DmaStreamError<E> {
+    /// Returns `true` when ping-pong buffers are safe to reuse immediately.
+    #[inline]
+    pub const fn can_reuse_buffers(&self) -> bool {
+        self.dma_idle_confirmed
+    }
+}
+
+/// Streams a single dirty `rect` over a [`StreamingDisplaySink`] with explicit failure metadata.
+///
+/// Identical to [`stream_strips_ping_pong`] on the normal path (zero heap allocation, no extra
+/// full-screen flush, no retries). On error, returns a [`DmaStreamError`] identifying the failed
+/// stage, whether DMA idle is confirmed (buffer reuse safety), and the region to re-invalidate.
+pub fn stream_strips_ping_pong_recoverable<S, F>(
+    sink: &mut S,
+    rect: IRect,
+    buf_a: &mut [Rgb565],
+    buf_b: &mut [Rgb565],
+    mut render_strip: F,
+) -> Result<StreamWindowStats, DmaStreamError<S::Error>>
+where
+    S: StreamingDisplaySink,
+    F: FnMut(IRect, &mut [Rgb565]),
+{
+    let budget = buf_a.len().min(buf_b.len());
+    let clipped = rect.intersect(sink.bounds());
+    if clipped.is_empty() {
+        return Ok(StreamWindowStats::default());
+    }
+    let width = clipped.width() as usize;
+    let height = clipped.height() as usize;
+    if budget < width {
+        return Ok(StreamWindowStats::default());
+    }
+
+    let opened = sink.begin_window(clipped).map_err(|error| DmaStreamError {
+        stage: DmaFailureStage::BeginWindow,
+        error,
+        invalid_region: clipped,
+        dma_idle_confirmed: true,
+    })?;
+    if opened.is_empty() {
+        return Ok(StreamWindowStats::default());
+    }
+
+    let chunk_rows = adaptive_chunk_rows(budget, width, height);
+    let mut stats = StreamWindowStats {
+        clipped: opened,
+        ..StreamWindowStats::default()
+    };
+
+    let mut use_b = false;
+    let mut dma_in_flight = false;
+    let mut in_flight_rect: Option<IRect> = None;
+    let mut y = opened.y0;
+
+    while y < opened.y1 {
+        let rows = chunk_rows.min((opened.y1 - y) as usize);
+        let pixel_count = width * rows;
+        let stripe = IRect::new(opened.x0, y, opened.width(), rows as i32);
+        let remaining = IRect::new(opened.x0, y, opened.width(), opened.y1 - y);
+
+        let dispatch = if use_b {
+            render_strip(stripe, &mut buf_b[..pixel_count]);
+            if dma_in_flight {
+                stats.overlapped_strips += 1;
+                if let Err(error) = sink.wait_dma_idle() {
+                    let invalid_region = match in_flight_rect {
+                        Some(r) => r.union(remaining),
+                        None => remaining,
+                    };
+                    return Err(DmaStreamError {
+                        stage: DmaFailureStage::WaitIdle,
+                        error,
+                        invalid_region,
+                        dma_idle_confirmed: false,
+                    });
+                }
+            }
+            match sink.write_window_strip(&buf_b[..pixel_count]) {
+                Ok(d) => d,
+                Err(error) => {
+                    return Err(DmaStreamError {
+                        stage: DmaFailureStage::StartTransfer,
+                        error,
+                        invalid_region: remaining,
+                        dma_idle_confirmed: true,
+                    });
+                }
+            }
+        } else {
+            render_strip(stripe, &mut buf_a[..pixel_count]);
+            if dma_in_flight {
+                stats.overlapped_strips += 1;
+                if let Err(error) = sink.wait_dma_idle() {
+                    let invalid_region = match in_flight_rect {
+                        Some(r) => r.union(remaining),
+                        None => remaining,
+                    };
+                    return Err(DmaStreamError {
+                        stage: DmaFailureStage::WaitIdle,
+                        error,
+                        invalid_region,
+                        dma_idle_confirmed: false,
+                    });
+                }
+            }
+            match sink.write_window_strip(&buf_a[..pixel_count]) {
+                Ok(d) => d,
+                Err(error) => {
+                    return Err(DmaStreamError {
+                        stage: DmaFailureStage::StartTransfer,
+                        error,
+                        invalid_region: remaining,
+                        dma_idle_confirmed: true,
+                    });
+                }
+            }
+        };
+
+        stats.strips += 1;
+        stats.pixels += pixel_count as u32;
+        match dispatch {
+            DmaDispatch::Empty => {
+                dma_in_flight = false;
+                in_flight_rect = None;
+            }
+            DmaDispatch::DirectFifo => {
+                stats.direct_fifo_strips += 1;
+                dma_in_flight = false;
+                in_flight_rect = None;
+            }
+            DmaDispatch::AsyncDma => {
+                stats.dma_strips += 1;
+                dma_in_flight = true;
+                in_flight_rect = Some(stripe);
+                use_b = !use_b;
+            }
+        }
+        y += rows as i32;
+    }
+
+    if dma_in_flight
+        && let Err(error) = sink.wait_dma_idle()
+    {
+        return Err(DmaStreamError {
+            stage: DmaFailureStage::FinishIdle,
+            error,
+            invalid_region: in_flight_rect.unwrap_or(opened),
+            dma_idle_confirmed: false,
+        });
     }
 
     Ok(stats)
@@ -1308,16 +1653,46 @@ fn clip_oled_page(config: OledConfig, page: u8, x0: i32, bytes: &[u8]) -> Option
     Some((hw_col, &bytes[start..start + len]))
 }
 
+/// Default maximum OLED I²C data payload bytes per transaction (excluding the `0x40` control byte).
+pub const OLED_I2C_DEFAULT_DATA_CHUNK: usize = 128;
+
 /// Zero-heap I2C SSD1306 / SH1106 / CH1116 paged OLED driver implementing [`MonoPageSink`].
 pub struct Ssd1306I2c<I2C> {
     i2c: I2C,
     config: OledConfig,
+    max_data_chunk: usize,
 }
 
 impl<I2C> Ssd1306I2c<I2C> {
-    /// Creates an I2C OLED driver with the given `config`.
+    /// Creates an I2C OLED driver with the given `config` and default 128-byte data chunks
+    /// (129 wire bytes including the `0x40` control byte).
     pub const fn new(i2c: I2C, config: OledConfig) -> Self {
-        Self { i2c, config }
+        Self {
+            i2c,
+            config,
+            max_data_chunk: OLED_I2C_DEFAULT_DATA_CHUNK,
+        }
+    }
+
+    /// Limits each I²C data write transaction to at most `max_write_bytes` wire bytes
+    /// (including the leading `0x40` control byte). Payload size is clamped to `1..=128`.
+    #[inline]
+    pub const fn with_max_i2c_write(mut self, max_write_bytes: usize) -> Self {
+        let payload = max_write_bytes.saturating_sub(1);
+        self.max_data_chunk = if payload == 0 {
+            1
+        } else if payload > OLED_I2C_DEFAULT_DATA_CHUNK {
+            OLED_I2C_DEFAULT_DATA_CHUNK
+        } else {
+            payload
+        };
+        self
+    }
+
+    /// Maximum data payload bytes sent per I²C transaction (excluding the `0x40` control byte).
+    #[inline]
+    pub const fn max_data_chunk(&self) -> usize {
+        self.max_data_chunk
     }
 
     /// OLED configuration.
@@ -1385,10 +1760,10 @@ impl<I2C: I2c> MonoPageSink for Ssd1306I2c<I2C> {
             .write(self.config.i2c_addr, &addr_pkt)
             .map_err(HalError::Bus)?;
 
-        // Stream data with 0x40 control prefix in 128-byte chunks (128x64 page = 1 I2C transaction).
-        let mut data_pkt = [0u8; 129];
+        // Stream data with 0x40 control prefix in `max_data_chunk`-byte chunks.
+        let mut data_pkt = [0u8; OLED_I2C_DEFAULT_DATA_CHUNK + 1];
         data_pkt[0] = 0x40;
-        for chunk in slice.chunks(128) {
+        for chunk in slice.chunks(self.max_data_chunk) {
             data_pkt[1..1 + chunk.len()].copy_from_slice(chunk);
             self.i2c
                 .write(self.config.i2c_addr, &data_pkt[..1 + chunk.len()])
@@ -1886,5 +2261,3 @@ impl fmt::Display for KeypadPinError {
         }
     }
 }
-
-impl core::error::Error for KeypadPinError {}

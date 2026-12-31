@@ -187,6 +187,75 @@ fn hot_reload_preserves_last_known_good_spec_on_invalid_edit() {
         .unwrap();
     assert_eq!(baseline.frame_hash, after_err.frame_hash);
     assert_eq!(baseline.spec_hash, after_err.spec_hash);
+    assert!(watcher.last_error().is_some());
 
     let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn hot_reload_survives_valid_partial_invalid_valid_sequence_and_preserves_focus() {
+    let path = temp_ui_path("sequence_focus");
+    let tmp_path = path.with_extension("ui.tmp");
+    fs::write(&path, INITIAL_UI).unwrap();
+
+    let mut watcher = DeclarativeHotReload::new(&path);
+    assert!(watcher.poll_reload().unwrap());
+    assert!(watcher.last_error().is_none());
+    assert!(watcher.set_focused_id(Some("btn_a")));
+    assert_eq!(watcher.focused_id(), Some("btn_a"));
+
+    let mut fb = OsFramebuffer::new(284, 240);
+    let baseline = watcher
+        .render_frame(&mut fb, HostRenderTier::Tft284x240Rgb565)
+        .unwrap();
+
+    // 1. Simulate partial/truncated write (editor mid-save).
+    let partial = &INITIAL_UI[..INITIAL_UI.len() / 2];
+    fs::write(&path, partial).unwrap();
+    let _ = watcher.poll_reload().unwrap_err();
+    assert!(watcher.last_error().is_some());
+    assert_eq!(watcher.focused_id(), Some("btn_a"));
+    let after_partial = watcher
+        .render_frame(&mut fb, HostRenderTier::Tft284x240Rgb565)
+        .unwrap();
+    assert_eq!(baseline.frame_hash, after_partial.frame_hash);
+    assert_eq!(baseline.spec_hash, after_partial.spec_hash);
+
+    // 2. Simulate invalid edit with out-of-range value.
+    let invalid = INITIAL_UI.replace("percent = 35", "percent = 150");
+    fs::write(&path, invalid).unwrap();
+    let err = watcher.poll_reload().unwrap_err();
+    assert!(matches!(
+        err,
+        HotReloadError::Spec(SpecError::InvalidPercent(150))
+    ));
+    assert!(watcher.last_error().is_some());
+    assert_eq!(watcher.focused_id(), Some("btn_a"));
+    let after_invalid = watcher
+        .render_frame(&mut fb, HostRenderTier::Tft284x240Rgb565)
+        .unwrap();
+    assert_eq!(baseline.frame_hash, after_invalid.frame_hash);
+
+    // 3. Simulate atomic temp-file replace with UPDATED_UI (btn_a still exists).
+    fs::write(&tmp_path, UPDATED_UI).unwrap();
+    fs::rename(&tmp_path, &path).unwrap();
+    assert!(watcher.poll_reload().unwrap());
+    assert!(watcher.last_error().is_none());
+    assert_eq!(watcher.focused_id(), Some("btn_a"));
+    let recovered = watcher
+        .render_frame(&mut fb, HostRenderTier::Tft284x240Rgb565)
+        .unwrap();
+    assert_ne!(baseline.frame_hash, recovered.frame_hash);
+
+    // 4. Valid reload that removes btn_a clears focus cleanly.
+    let without_btn_a = UPDATED_UI.replace(
+        "[node btn_a]\nparent = actions\nkind = button\nlabel = STOP\nvariant = danger\n",
+        "",
+    );
+    fs::write(&path, without_btn_a).unwrap();
+    assert!(watcher.poll_reload().unwrap());
+    assert!(watcher.focused_id().is_none());
+
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&tmp_path);
 }

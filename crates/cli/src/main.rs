@@ -1,3 +1,10 @@
+mod clean;
+mod cleanup;
+mod log_filter;
+mod monitor_log;
+mod monitor;
+mod device;
+mod explain;
 mod terminal;
 mod timings;
 
@@ -31,6 +38,7 @@ const AFTER_HELP: &str = "\
 
   排障与维护
     mio doctor [--json]     检查主机工具链与 RV32 编译目标
+    mio explain [--save]    解释触发重编译的原因（可选保存基线快照）
     mio clean               清理 Cargo 构建产物（不删除工程源码）
 
 退出码：
@@ -126,6 +134,20 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// 解释触发重编译的原因（对比 .mio/explain-snapshot.json 基线快照）
+    Explain {
+        /// 启用 CATCAT ST7789 屏幕与实体按键特性
+        #[arg(long)]
+        catcat: bool,
+        #[arg(long)]
+        release: bool,
+        /// 将当前构建输入指纹保存为新的基线快照
+        #[arg(long)]
+        save: bool,
+        /// 以带版本号的 JSON 文档输出诊断报告
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
@@ -137,6 +159,12 @@ struct Upload {
     release: bool,
     #[arg(short, long)]
     port: Option<String>,
+    /// 烧录前用于校验应用镜像容量的本地分区表 TOML 路径（按需开启）
+    #[arg(long)]
+    partition_table: Option<PathBuf>,
+    /// 配合 --partition-table 使用的目标应用分区名（默认 app）
+    #[arg(long, default_value = "app")]
+    partition: String,
 }
 
 #[derive(Debug)]
@@ -168,7 +196,9 @@ impl std::error::Error for SilentExit {}
 #[derive(Serialize)]
 struct DoctorCheck {
     name: String,
+    group: &'static str,
     kind: &'static str,
+    required: bool,
     ok: bool,
     detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,6 +225,7 @@ struct BuildReport {
     target: &'static str,
     profile: &'static str,
     catcat: bool,
+    variant: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     artifact: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,6 +260,7 @@ fn execute(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
 enum BuildError {
     CargoLaunch(String),
     CargoFailed(String),
@@ -262,18 +294,77 @@ impl BuildError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BuildSpec {
+    target: &'static str,
+    release: bool,
+    catcat: bool,
+}
+
+impl BuildSpec {
+    fn new(release: bool, catcat: bool) -> Self {
+        Self {
+            target: TARGET,
+            release,
+            catcat,
+        }
+    }
+
+    fn variant_id(self) -> String {
+        let feature = if self.catcat { "catcat" } else { "default" };
+        let profile = if self.release { "release" } else { "dev" };
+        format!("{feature}-{profile}")
+    }
+
+    fn isolated_target_dir(self, base: &Path) -> PathBuf {
+        base.join("mio").join(self.variant_id())
+    }
+}
+
+fn base_target_dir() -> PathBuf {
+    env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target"))
+}
+
+fn resolve_firmware_artifact(
+    stdout: &[u8],
+    spec: BuildSpec,
+) -> std::result::Result<PathBuf, BuildError> {
+    let mut images = Vec::new();
+    for msg in Message::parse_stream(stdout) {
+        let parsed = msg.map_err(|e| BuildError::StreamParse(e.to_string()))?;
+        if let Message::CompilerArtifact(a) = parsed
+            && a.target.is_bin()
+            && a.features.iter().any(|f| f == "catcat") == spec.catcat
+            && let Some(path) = a.executable
+        {
+            images.push(path.into_std_path_buf());
+        }
+    }
+    if images.len() != 1 {
+        return Err(BuildError::ArtifactCount(images.len()));
+    }
+    Ok(images.remove(0))
+}
+
 fn build_firmware(release: bool, catcat: bool, inherit_stderr: bool) -> std::result::Result<PathBuf, BuildError> {
+    let spec = BuildSpec::new(release, catcat);
+    let target_dir = spec.isolated_target_dir(&base_target_dir());
     let mut cargo = Command::new("cargo");
-    cargo.args([
-        "build",
-        "--target",
-        TARGET,
-        "--message-format=json-render-diagnostics",
-    ]);
-    if catcat {
+    cargo
+        .args([
+            "build",
+            "--target",
+            spec.target,
+            "--message-format=json-render-diagnostics",
+            "--target-dir",
+        ])
+        .arg(&target_dir);
+    if spec.catcat {
         cargo.args(["--features", "catcat"]);
     }
-    if release {
+    if spec.release {
         cargo.arg("--release");
     }
     if inherit_stderr {
@@ -294,20 +385,7 @@ fn build_firmware(release: bool, catcat: bool, inherit_stderr: bool) -> std::res
             .to_owned();
         return Err(BuildError::CargoFailed(stderr_tail));
     }
-    let mut images = Vec::new();
-    for msg in Message::parse_stream(output.stdout.as_slice()) {
-        let parsed = msg.map_err(|e| BuildError::StreamParse(e.to_string()))?;
-        if let Message::CompilerArtifact(a) = parsed
-            && a.target.is_bin()
-            && let Some(path) = a.executable
-        {
-            images.push(path.into_std_path_buf());
-        }
-    }
-    if images.len() != 1 {
-        return Err(BuildError::ArtifactCount(images.len()));
-    }
-    Ok(images.remove(0))
+    resolve_firmware_artifact(output.stdout.as_slice(), spec)
 }
 
 fn device(action: &str, port: Option<String>) -> Command {
@@ -319,10 +397,22 @@ fn device(action: &str, port: Option<String>) -> Command {
     cmd
 }
 
+fn preflight_partition_check(opts: &Upload, image: &Path, quiet: bool) -> Result<()> {
+    if let Some(table_path) = opts.partition_table.as_deref() {
+        let report =
+            ravomio_core::partition::check_image_file_fit(table_path, &opts.partition, image)?;
+        if !quiet {
+            println!("{}", ravomio_core::partition::format_fit_report(&report));
+        }
+    }
+    Ok(())
+}
+
 fn upload(opts: Upload, monitor: bool) -> Result<()> {
     let project = load_project_guided()?;
     let image = build_firmware(opts.release, opts.catcat, true)
         .map_err(|e| anyhow!("{}", e.message()))?;
+    preflight_partition_check(&opts, &image, false)?;
     let mut cmd = device("flash", opts.port);
     if monitor {
         cmd.args(["--monitor", "--monitor-baud"])
@@ -409,6 +499,29 @@ fn run_with_timings(
         }
     };
     let build_ms = Some(build_start.elapsed().as_millis() as u64);
+
+    if let Err(err) = preflight_partition_check(&opts, &image, json) {
+        let report = timings::build_report(timings::TimingsInput {
+            board: Some(project.board),
+            target: TARGET,
+            profile,
+            catcat: opts.catcat,
+            total_ms: total_start.elapsed().as_millis() as u64,
+            cli_ms,
+            cli_failed: false,
+            build_ms,
+            build_failed: false,
+            flash_ms: None,
+            flash_failed: true,
+            boot: timings::BootOutcome::Skipped,
+            error: Some(format!("{err:#}")),
+        });
+        emit_timings_report(&report, json)?;
+        if json {
+            bail!(SilentExit);
+        }
+        return Err(err);
+    }
 
     let flash_start = Instant::now();
     let mut flash_cmd = device("flash", opts.port.clone());
@@ -507,33 +620,68 @@ fn run_with_timings(
     Ok(())
 }
 
+const MSRV_MINOR: u32 = 89;
+
+fn parse_tool_minor_version(output: &str) -> Option<(u32, u32)> {
+    // Expects formats like "rustc 1.89.0 (...)" or "cargo 1.89.0 (...)"
+    let ver = output.split_whitespace().nth(1)?;
+    let mut parts = ver.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor_str = parts.next()?;
+    let minor: u32 = minor_str.split('-').next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+fn check_tool(name: &str, group: &'static str, required: bool, remedy: &str, min_minor: Option<u32>) -> DoctorCheck {
+    let out = Command::new(name).arg("--version").output();
+    let (ok, detail, check_remedy) = match out {
+        Ok(o) if o.status.success() => {
+            let ver = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+            if let Some(req_minor) = min_minor
+                && let Some((major, minor)) = parse_tool_minor_version(&ver)
+                && (major < 1 || (major == 1 && minor < req_minor))
+            {
+                let msg = format!("{ver} (below MSRV 1.{req_minor})");
+                (
+                    false,
+                    msg,
+                    Some(format!("升级工具链：rustup update stable（最低要求 1.{req_minor}）")),
+                )
+            } else {
+                (true, if ver.is_empty() { "OK".into() } else { ver }, None)
+            }
+        }
+        _ => (false, "missing or unavailable".into(), Some(remedy.to_owned())),
+    };
+    DoctorCheck {
+        name: name.to_owned(),
+        group,
+        kind: "tool",
+        required,
+        ok,
+        detail,
+        remedy: check_remedy,
+    }
+}
+
 fn run_doctor(json: bool) -> Result<()> {
     let mut checks = Vec::new();
     let mut remedies = Vec::new();
 
-    for (tool, remedy) in [
-        ("cargo", "通过 https://rustup.rs 安装 Rust 工具链（含 cargo）"),
-        ("rustc", "通过 https://rustup.rs 安装 rustc 编译器"),
-        ("espflash", "安装烧录工具：cargo install espflash"),
+    for (tool, group, required, remedy, min_minor) in [
+        ("cargo", "core", true, "通过 https://rustup.rs 安装 Rust 工具链（含 cargo）", Some(MSRV_MINOR)),
+        ("rustc", "core", true, "通过 https://rustup.rs 安装 rustc 编译器", Some(MSRV_MINOR)),
+        ("espflash", "core", true, "安装烧录工具：cargo install espflash", None),
+        ("cc", "linker", false, "安装系统 C 链接器（如 gcc / clang）用于主机预览与 build.rs", None),
+        ("fontconv", "assets", false, "安装字体转换工具：cargo install --path tools/fontconv", None),
     ] {
-        let out = Command::new(tool).arg("--version").output();
-        let (ok, detail) = match out {
-            Ok(o) if o.status.success() => {
-                let ver = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-                (true, if ver.is_empty() { "OK".into() } else { ver })
-            }
-            _ => (false, "missing or unavailable".into()),
-        };
-        if !ok {
-            remedies.push(remedy.to_owned());
+        let c = check_tool(tool, group, required, remedy, min_minor);
+        if c.required && !c.ok
+            && let Some(r) = &c.remedy
+        {
+            remedies.push(r.clone());
         }
-        checks.push(DoctorCheck {
-            name: tool.to_owned(),
-            kind: "tool",
-            ok,
-            detail,
-            remedy: (!ok).then(|| remedy.to_owned()),
-        });
+        checks.push(c);
     }
 
     let target_remedy = format!("rustup target add {TARGET}");
@@ -562,13 +710,45 @@ fn run_doctor(json: bool) -> Result<()> {
     }
     checks.push(DoctorCheck {
         name: TARGET.to_owned(),
+        group: "target",
         kind: "rustup_target",
+        required: true,
         ok: target_ok,
         detail: target_detail,
         remedy: (!target_ok).then_some(target_remedy),
     });
 
-    let healthy = checks.iter().all(|c| c.ok);
+    #[cfg(target_os = "linux")]
+    let (display_ok, display_detail, display_remedy) = {
+        let has_display = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland {
+            (true, "wayland".into(), None)
+        } else if has_display {
+            (true, "x11".into(), None)
+        } else {
+            (
+                false,
+                "no display server (headless: DISPLAY/WAYLAND_DISPLAY unset)".into(),
+                Some("无窗口 CI 可忽略；桌面预览需设置 DISPLAY 或 WAYLAND_DISPLAY".into()),
+            )
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (display_ok, display_detail, display_remedy): (bool, String, Option<String>) =
+        (true, "native display".into(), None);
+
+    checks.push(DoctorCheck {
+        name: "display".to_owned(),
+        group: "host_graphics",
+        kind: "display",
+        required: false,
+        ok: display_ok,
+        detail: display_detail,
+        remedy: display_remedy,
+    });
+
+    let healthy = checks.iter().filter(|c| c.required).all(|c| c.ok);
 
     if json {
         let report = DoctorReport {
@@ -587,10 +767,13 @@ fn run_doctor(json: bool) -> Result<()> {
     }
 
     for c in &checks {
+        let tag = if c.required { "" } else { " [optional]" };
         if c.ok {
-            println!("{}: OK", c.name);
+            println!("[{}] {}{}: OK ({})", c.group, c.name, tag, c.detail);
+        } else if let Some(r) = &c.remedy {
+            println!("[{}] {}{}: {} -> {}", c.group, c.name, tag, c.detail, r);
         } else {
-            println!("{}: {}", c.name, c.detail);
+            println!("[{}] {}{}: {}", c.group, c.name, tag, c.detail);
         }
     }
     if !healthy {
@@ -605,7 +788,9 @@ fn run_doctor(json: bool) -> Result<()> {
 }
 
 fn run_build(release: bool, catcat: bool, json: bool) -> Result<()> {
+    let spec = BuildSpec::new(release, catcat);
     let profile = if release { "release" } else { "dev" };
+    let variant = spec.variant_id();
     if json {
         let project = match Project::load() {
             Ok(p) => p,
@@ -618,6 +803,7 @@ fn run_build(release: bool, catcat: bool, json: bool) -> Result<()> {
                     target: TARGET,
                     profile,
                     catcat,
+                    variant,
                     artifact: None,
                     stage: Some("config"),
                     error: Some(format!("{err:#}")),
@@ -636,6 +822,7 @@ fn run_build(release: bool, catcat: bool, json: bool) -> Result<()> {
                     target: TARGET,
                     profile,
                     catcat,
+                    variant,
                     artifact: Some(image.display().to_string()),
                     stage: None,
                     error: None,
@@ -652,6 +839,7 @@ fn run_build(release: bool, catcat: bool, json: bool) -> Result<()> {
                     target: TARGET,
                     profile,
                     catcat,
+                    variant,
                     artifact: None,
                     stage: Some(err.stage()),
                     error: Some(err.message()),
@@ -821,8 +1009,18 @@ fn run_preview_or_sim(sim_speed: Option<u32>) -> Result<()> {
     ensure!(host.status.success(), "rustc --print host-tuple 执行失败");
     let host_triple = std::str::from_utf8(&host.stdout)?.trim();
 
+    let preview_target_dir = base_target_dir().join("mio").join("preview-host");
     let mut cargo = Command::new("cargo");
-    cargo.args(["run", "--manifest-path", manifest, "--target", host_triple]);
+    cargo
+        .args([
+            "run",
+            "--manifest-path",
+            manifest,
+            "--target",
+            host_triple,
+            "--target-dir",
+        ])
+        .arg(&preview_target_dir);
     if let Some(speed) = sim_speed {
         cargo.args(["--", "--sim"]).arg(speed.to_string());
     }
@@ -873,6 +1071,29 @@ fn run_cli() -> Result<()> {
         Action::Preview => run_preview_or_sim(None),
         Action::Sim { speed } => run_preview_or_sim(Some(speed)),
         Action::Doctor { json } => run_doctor(json),
+        Action::Explain {
+            catcat,
+            release,
+            save,
+            json,
+        } => {
+            let project = load_project_guided()?;
+            let cwd = env::current_dir()?;
+            let profile = if release { "release" } else { "dev" };
+            let snap_path = explain::snapshot_path(&cwd);
+            let prev = explain::load_snapshot(&snap_path)?;
+            let curr = explain::collect_snapshot(&cwd, &project.board, TARGET, profile, catcat);
+            if save {
+                explain::save_snapshot(&snap_path, &curr)?;
+            }
+            let report = explain::build_report(&curr, prev.as_ref(), &[], save);
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print!("{}", explain::format_human_report(&report));
+            }
+            Ok(())
+        }
         Action::Build {
             release,
             catcat,
@@ -922,5 +1143,84 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn artifact_line(exe: &str, features: &[&str]) -> String {
+        let feats: Vec<String> = features.iter().map(|f| format!("\"{f}\"")).collect();
+        format!(
+            r#"{{"reason":"compiler-artifact","package_id":"demo 0.1.0 (path+file:///tmp/demo)","manifest_path":"/tmp/demo/Cargo.toml","target":{{"kind":["bin"],"crate_types":["bin"],"name":"demo","src_path":"/tmp/demo/src/main.rs","edition":"2024","doc":false,"doctest":false,"test":false}},"profile":{{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":false}},"features":[{}],"filenames":["{exe}"],"executable":"{exe}","fresh":false}}"#,
+            feats.join(",")
+        )
+    }
+
+    #[test]
+    fn variant_id_and_target_dir_are_distinct() {
+        let base = Path::new("/tmp/target");
+        let default_dev = BuildSpec::new(false, false);
+        let default_rel = BuildSpec::new(true, false);
+        let catcat_dev = BuildSpec::new(false, true);
+        let catcat_rel = BuildSpec::new(true, true);
+
+        let ids = [
+            default_dev.variant_id(),
+            default_rel.variant_id(),
+            catcat_dev.variant_id(),
+            catcat_rel.variant_id(),
+        ];
+        assert_eq!(ids, ["default-dev", "default-release", "catcat-dev", "catcat-release"]);
+
+        let dirs = [
+            default_dev.isolated_target_dir(base),
+            default_rel.isolated_target_dir(base),
+            catcat_dev.isolated_target_dir(base),
+            catcat_rel.isolated_target_dir(base),
+        ];
+        for i in 0..dirs.len() {
+            for j in (i + 1)..dirs.len() {
+                assert_ne!(dirs[i], dirs[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_firmware_artifact_filters_by_catcat_feature() {
+        let default_exe = "/tmp/target/mio/default-dev/riscv32imc-unknown-none-elf/debug/demo";
+        let catcat_exe = "/tmp/target/mio/catcat-dev/riscv32imc-unknown-none-elf/debug/demo";
+        let stream = format!(
+            "{}\n{}\n",
+            artifact_line(default_exe, &[]),
+            artifact_line(catcat_exe, &["catcat"])
+        );
+
+        let got_default =
+            resolve_firmware_artifact(stream.as_bytes(), BuildSpec::new(false, false)).unwrap();
+        assert_eq!(got_default, PathBuf::from(default_exe));
+
+        let got_catcat =
+            resolve_firmware_artifact(stream.as_bytes(), BuildSpec::new(false, true)).unwrap();
+        assert_eq!(got_catcat, PathBuf::from(catcat_exe));
+    }
+
+    #[test]
+    fn resolve_firmware_artifact_rejects_missing_or_ambiguous_artifacts() {
+        let only_default = format!(
+            "{}\n",
+            artifact_line("/tmp/target/mio/default-dev/debug/demo", &[])
+        );
+        let err = resolve_firmware_artifact(only_default.as_bytes(), BuildSpec::new(false, true));
+        assert!(matches!(err, Err(BuildError::ArtifactCount(0))));
+
+        let two_catcat = format!(
+            "{}\n{}\n",
+            artifact_line("/tmp/a/demo", &["catcat"]),
+            artifact_line("/tmp/b/demo", &["catcat"])
+        );
+        let err = resolve_firmware_artifact(two_catcat.as_bytes(), BuildSpec::new(false, true));
+        assert!(matches!(err, Err(BuildError::ArtifactCount(2))));
     }
 }

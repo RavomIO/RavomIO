@@ -67,6 +67,8 @@ pub struct LinuxFbSink {
     file: File,
     info: FbInfo,
     row_scratch: Vec<u8>,
+    x_offset: u32,
+    y_offset: u32,
 }
 
 impl LinuxFbSink {
@@ -84,13 +86,45 @@ impl LinuxFbSink {
             file,
             info,
             row_scratch: Vec::with_capacity(info.stride_bytes),
+            x_offset: 0,
+            y_offset: 0,
         })
+    }
+
+    /// Sets a non-zero visible viewport origin (`xoffset`, `yoffset` in pixels) within the backing buffer.
+    #[inline]
+    pub const fn with_visible_offset(mut self, x_offset: u32, y_offset: u32) -> Self {
+        self.x_offset = x_offset;
+        self.y_offset = y_offset;
+        self
     }
 
     /// Framebuffer geometry and pixel format metadata.
     #[inline]
     pub const fn info(&self) -> FbInfo {
         self.info
+    }
+
+    /// Validates framebuffer geometry and stride for a given pixel width in bytes.
+    fn validate_geometry(&self, bytes_per_pixel: usize) -> io::Result<()> {
+        if self.info.width <= 0 || self.info.height <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "framebuffer dimensions must be positive",
+            ));
+        }
+        let min_stride = (self.info.width as usize)
+            .checked_mul(bytes_per_pixel)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "framebuffer width overflow")
+            })?;
+        if self.info.stride_bytes < min_stride {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "framebuffer stride is smaller than visible row width",
+            ));
+        }
+        Ok(())
     }
 
     fn write_rows(
@@ -100,12 +134,38 @@ impl LinuxFbSink {
         bytes_per_pixel: usize,
         mut encode_row: impl FnMut(usize, usize, &mut Vec<u8>),
     ) -> io::Result<()> {
+        self.validate_geometry(bytes_per_pixel)?;
         let clipped = rect.intersect(self.info.bounds());
         if clipped.is_empty() {
             return Ok(());
         }
         let x_skip = (clipped.x0 - rect.x0) as usize;
         let row_pixels = clipped.width() as usize;
+        let row_bytes = row_pixels
+            .checked_mul(bytes_per_pixel)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "row byte count overflow"))?
+            as u64;
+
+        let fb_len = self.file.metadata()?.len();
+        let last_y = (self.y_offset as u64)
+            .checked_add((clipped.y1 - 1) as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "y offset overflow"))?;
+        let fb_x0 = (self.x_offset as u64)
+            .checked_add(clipped.x0 as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "x offset overflow"))?;
+        let max_end = last_y
+            .checked_mul(self.info.stride_bytes as u64)
+            .and_then(|base| base.checked_add(fb_x0.checked_mul(bytes_per_pixel as u64)?))
+            .and_then(|off| off.checked_add(row_bytes))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "framebuffer offset overflow")
+            })?;
+        if max_end > fb_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "framebuffer backing file is shorter than target write range",
+            ));
+        }
 
         for y in clipped.y0..clipped.y1 {
             let src_row = (y - rect.y0) as usize;
@@ -113,8 +173,9 @@ impl LinuxFbSink {
             self.row_scratch.clear();
             encode_row(src_start, row_pixels, &mut self.row_scratch);
 
-            let offset = (y as u64) * (self.info.stride_bytes as u64)
-                + (clipped.x0 as u64) * (bytes_per_pixel as u64);
+            let fb_y = (self.y_offset as u64) + (y as u64);
+            let offset =
+                fb_y * (self.info.stride_bytes as u64) + fb_x0 * (bytes_per_pixel as u64);
             self.file.seek(SeekFrom::Start(offset))?;
             self.file.write_all(&self.row_scratch)?;
         }
@@ -193,17 +254,25 @@ impl RawInputEvent {
 }
 
 /// Stateful converter mapping raw Linux `evdev` (`EV_KEY`, `EV_ABS`, `EV_SYN`) packets into [`PalEvent`]s.
+///
+/// Tracks `SYN_REPORT` / `SYN_DROPPED` boundaries and active pointer state so callers can call
+/// [`EvdevMapper::reset`] on device disconnect/reconnect without leaving stuck drags or emitting
+/// spurious clicks.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EvdevMapper {
     abs_x: i32,
     abs_y: i32,
     pending_move: bool,
+    pointer_down: bool,
 }
 
 impl EvdevMapper {
     pub const EV_SYN: u16 = 0x00;
     pub const EV_KEY: u16 = 0x01;
     pub const EV_ABS: u16 = 0x03;
+
+    pub const SYN_REPORT: u16 = 0x00;
+    pub const SYN_DROPPED: u16 = 0x03;
 
     pub const ABS_X: u16 = 0x00;
     pub const ABS_Y: u16 = 0x01;
@@ -227,7 +296,25 @@ impl EvdevMapper {
             abs_x: 0,
             abs_y: 0,
             pending_move: false,
+            pointer_down: false,
         }
+    }
+
+    /// Resets transient input state (e.g. on device disconnect or reconnect).
+    ///
+    /// If the pointer was held down when reset, emits a synthetic [`PalEvent::PointerUp`] at the
+    /// last known position so downstream UI state does not keep a dangling drag. Clears cached
+    /// coordinates and any pending uncommitted move so a reconnected device starts clean.
+    pub fn reset(&mut self) -> Option<PalEvent> {
+        let release = self.pointer_down.then_some(PalEvent::PointerUp {
+            x: self.abs_x,
+            y: self.abs_y,
+        });
+        self.abs_x = 0;
+        self.abs_y = 0;
+        self.pending_move = false;
+        self.pointer_down = false;
+        release
     }
 
     /// Feeds one [`RawInputEvent`] and optionally emits a high-level [`PalEvent`].
@@ -246,22 +333,32 @@ impl EvdevMapper {
                 }
                 _ => None,
             },
-            Self::EV_SYN if self.pending_move => {
-                self.pending_move = false;
-                Some(PalEvent::PointerMove {
-                    x: self.abs_x,
-                    y: self.abs_y,
-                })
-            }
+            Self::EV_SYN => match ev.code {
+                Self::SYN_REPORT if self.pending_move => {
+                    self.pending_move = false;
+                    Some(PalEvent::PointerMove {
+                        x: self.abs_x,
+                        y: self.abs_y,
+                    })
+                }
+                Self::SYN_DROPPED => self.reset(),
+                _ => None,
+            },
             Self::EV_KEY => match (ev.code, ev.value) {
-                (Self::BTN_TOUCH | Self::BTN_LEFT, 1) => Some(PalEvent::PointerDown {
-                    x: self.abs_x,
-                    y: self.abs_y,
-                }),
-                (Self::BTN_TOUCH | Self::BTN_LEFT, 0) => Some(PalEvent::PointerUp {
-                    x: self.abs_x,
-                    y: self.abs_y,
-                }),
+                (Self::BTN_TOUCH | Self::BTN_LEFT, 1) if !self.pointer_down => {
+                    self.pointer_down = true;
+                    Some(PalEvent::PointerDown {
+                        x: self.abs_x,
+                        y: self.abs_y,
+                    })
+                }
+                (Self::BTN_TOUCH | Self::BTN_LEFT, 0) if self.pointer_down => {
+                    self.pointer_down = false;
+                    Some(PalEvent::PointerUp {
+                        x: self.abs_x,
+                        y: self.abs_y,
+                    })
+                }
                 // Press (`1`) or typematic repeat (`2`) for navigation keys:
                 (Self::KEY_DOWN | Self::KEY_TAB, 1 | 2) => Some(PalEvent::FocusNext),
                 (Self::KEY_UP, 1 | 2) => Some(PalEvent::FocusPrev),

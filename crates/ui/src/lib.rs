@@ -6,19 +6,28 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod accel;
+pub mod asset_cache;
 pub mod cjk_fonts;
 pub mod damage;
+pub mod panel_granularity;
+pub mod damage_history;
 pub mod declarative;
+pub mod deferred;
 pub mod font;
 pub mod icon;
 pub mod icons;
+pub mod image_decoder;
 pub mod motion;
+pub mod page_handle;
 pub mod pal;
 pub mod pixel;
+pub mod quality;
 pub mod render;
+pub mod subscription;
 pub mod surface;
 pub mod text;
 pub mod tier;
+pub mod timer;
 pub mod ui;
 
 pub use crate::icons::{
@@ -29,11 +38,16 @@ pub use accel::{
     render_strips_accelerated_dma, render_strips_dma_ping_pong,
 };
 pub use cjk_fonts::{FONT_CJK_12_1BPP, FONT_CJK_15_4BPP, FONT_CJK_20_4BPP};
-pub use damage::{DamageList, MonoPage, PageIter, StripIter};
+pub use damage::{
+    BufferDamageTracker, ConsumerDamage, DamageList, FrameDamage, MonoPage, PageIter, StripIter,
+};
 pub use declarative::{
     LayoutAxis, LayoutConstraint, MAX_UI_NODES, NodeKind, ParseErrorKind, RenderSummary,
     ResponsiveTokens, ScreenTier, SizeConstraint, SpecError, ThemeToken, UI_SPEC_VERSION, UiNode,
     UiSpec, VisibilityMask,
+};
+pub use deferred::{
+    DeferredAction, DeferredError, DeferredQueue, DrainReport, OpToken, ResourceHandle,
 };
 pub use font::{
     BitmapFont, FONT_5X7, Font5x7, PackedFont, PackedGlyph, TextFont, WrappedLineIter,
@@ -43,24 +57,37 @@ pub use icon::{
     draw_icon, draw_icon_aa, draw_icon_rotated, draw_icon_rotated_aa, draw_shapes_rotated_aa,
     rasterize_icon_ssaa,
 };
+pub use image_decoder::{
+    ByteStream, DecodeError, DecoderRegistry, ImageDecoder, ImageInfo, MAX_DECODERS,
+    MAX_PROBE_PREFIX, ProbeOutcome, ReplayStream, StreamError,
+};
 pub use motion::{
     AnimContext, AnimKey, Animator, CircularReveal, CircularTransition, CurtainTransition,
     DiffCrossfade, DirectionalWipe, Easing, FixedEasing, FixedGlide, FixedScalarTransition,
     FixedTransition, Glide, Motion, Q16_ONE, RasterFade, Transition, WipeDirection, WipeStep,
     apply_soft_leading_edge, lerp_i32_q16, mix_rgb565, q16_mul,
 };
+pub use page_handle::{PageHandle, PageReceiptError, PageRef, PageRequest, PageTable};
 pub use pal::{
-    AgentContext, AgentState, Clock, EmbeddedPal, FrameInput, GestureDirection, GestureKind,
-    InputSource, InputTracker, MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
+    AgentContext, AgentState, Clock, CursorBlinkPolicy, DoubleClickDetector, EmbeddedPal,
+    FrameInput, GestureDirection, GestureKind, InputSource, InputTracker, InteractionTiming,
+    MergedInput, NullInput, Pal, PalError, PalEvent, VoiceIntent,
 };
 pub use pixel::{Color, Mono1, Pixel, Rgb565, Xrgb8888};
+pub use quality::{
+    QualityController, QualityEffects, QualityLevel, QualityPolicy, QualityStats,
+};
 pub use render::{DisplaySink, FrameStats, MonoPageSink, render_mono_pages, render_strips};
+pub use subscription::{
+    MAX_SUBSCRIPTIONS, SubscriptionBackend, SubscriptionDiff, SubscriptionKey, SubscriptionTable,
+};
 pub use surface::{Canvas, ClippedCanvas, MonoPageBuffer, StripBuffer};
 pub use text::FixedText;
 pub use tier::{
     AccelDmaBackend, BudgetError, LowRamMonoPageBackend, LowRamStripBackend, RenderBackend,
     RenderProfile, RenderTier, TierFrameStats,
 };
+pub use timer::{PageTimerPool, TimerControl, TimerError, TimerHandle, TimerMode};
 pub use ui::{
     App, Axis, ButtonVariant, DialogAction, Input, Response, StatusState, Style, Theme, Tone, Ui,
 };
@@ -237,3 +264,42 @@ mod tests {
         assert_eq!(rect.bar_damage(252, u32::MAX), None);
     }
 }
+
+pub mod refresh;
+pub use refresh::{FrameRefresh, RefreshRequest};
+
+pub mod prewarm;
+pub use prewarm::{
+    AssetKind, PrewarmItem, PrewarmPlan, PrewarmPolicy, PrewarmRunner, PrewarmStats, StepResult,
+};
+
+pub mod event_queue;
+pub use event_queue::{
+    BoundedEventQueue, EventRecoveryState, InputEvent, KeySnapshot, OverflowFlags,
+};
+
+pub mod slab;
+pub use slab::{DecodeError as SlabDecodeError, DecodePriority, SlabError, SlabLease, SlabPool, SlabStats};
+
+pub mod feedback;
+pub use feedback::{
+    FeedbackDispatcher, FeedbackKind, FeedbackPolicy, FeedbackSink, FeedbackStats,
+    MAX_INPUT_WAIT_MS, NonBlockingPulse, NullFeedback, PulseSpec,
+};
+
+pub mod post_layout;
+pub use post_layout::{
+    LogicalFramePhase, PostLayoutControl, PostLayoutFlushSummary, PostLayoutId, PostLayoutQueue,
+};
+
+pub mod trace;
+pub use trace::{
+    FrameTiming, FrameTraceBuffer, LatencySummary, TraceEvent, TraceStage,
+    compute_latency_summary, summarize_frame,
+};
+
+pub mod layers;
+pub use layers::{
+    LayerBlendMode, LayerCaps, LayerComposeStats, LayerFallbackReason, LayerFormat, LayerSurface,
+    composite_layers_or_fallback, validate_layers,
+};

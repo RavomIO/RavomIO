@@ -1,8 +1,17 @@
+pub mod migrate;
+pub mod flash_plan;
+pub mod strip_report;
+pub mod assets;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
+pub mod ab_drift;
 pub mod int01;
+pub mod pins;
 
 pub const BOARD: &str = "esp32-c3-devkitm-1";
 pub const TARGET: &str = "riscv32imc-unknown-none-elf";
@@ -19,12 +28,27 @@ pub enum RenderTierKind {
     AccelPsramDma,
 }
 
+/// Pixel format declared in `mio.toml` (`[display]`) and board capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DisplayPixelFormat {
+    /// 1-bit monochrome vertical-page OLED format.
+    Mono1,
+    /// 16-bit RGB565 packed format (typical SPI color TFT).
+    Rgb565,
+    /// 32-bit ARGB8888 format (typical host simulator / accelerated framebuffer).
+    Argb8888,
+}
+
 /// Hardware capability bounds for a supported target board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoardCapabilities {
     pub board: &'static str,
     pub max_sram_bytes: usize,
     pub max_psram_bytes: usize,
+    pub max_width: u16,
+    pub max_height: u16,
+    pub supported_pixel_formats: &'static [DisplayPixelFormat],
     pub supports_hw_2d: bool,
     pub supports_async_dma: bool,
 }
@@ -37,12 +61,129 @@ impl BoardCapabilities {
                 board: BOARD,
                 max_sram_bytes: 400 * 1024,
                 max_psram_bytes: 0,
+                max_width: 320,
+                max_height: 320,
+                supported_pixel_formats: &[DisplayPixelFormat::Mono1, DisplayPixelFormat::Rgb565],
                 supports_hw_2d: false,
                 supports_async_dma: true,
             })
         } else {
             None
         }
+    }
+
+    pub fn supports_pixel_format(&self, fmt: DisplayPixelFormat) -> bool {
+        self.supported_pixel_formats.contains(&fmt)
+    }
+}
+
+/// Declared display panel and transport capability in `mio.toml` (`[display]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayConfig {
+    pub width: u16,
+    pub height: u16,
+    pub pixel_format: DisplayPixelFormat,
+    #[serde(default)]
+    pub dma: bool,
+    #[serde(default)]
+    pub external_ram: bool,
+    #[serde(default)]
+    pub hw_accel: bool,
+}
+
+impl DisplayConfig {
+    /// Validates display capability fields against board capability bounds.
+    pub fn validate(&self, board_caps: Option<&BoardCapabilities>) -> Result<()> {
+        ensure!(self.width > 0, "display.width must be positive");
+        ensure!(self.height > 0, "display.height must be positive");
+
+        if let Some(caps) = board_caps {
+            ensure!(
+                self.width <= caps.max_width,
+                "display.width ({}) exceeds board `{}` limit ({})",
+                self.width,
+                caps.board,
+                caps.max_width
+            );
+            ensure!(
+                self.height <= caps.max_height,
+                "display.height ({}) exceeds board `{}` limit ({})",
+                self.height,
+                caps.board,
+                caps.max_height
+            );
+            ensure!(
+                caps.supports_pixel_format(self.pixel_format),
+                "display.pixel_format ({:?}) is not supported by board `{}`",
+                self.pixel_format,
+                caps.board
+            );
+            if self.dma {
+                ensure!(
+                    caps.supports_async_dma,
+                    "display.dma is enabled, but board `{}` does not support async DMA",
+                    caps.board
+                );
+            }
+            if self.external_ram {
+                ensure!(
+                    caps.max_psram_bytes > 0,
+                    "display.external_ram is enabled, but board `{}` has no external RAM",
+                    caps.board
+                );
+            }
+            if self.hw_accel {
+                ensure!(
+                    caps.supports_hw_2d,
+                    "display.hw_accel is enabled, but board `{}` does not support 2D acceleration",
+                    caps.board
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates compatibility between `[display]` and `[render]` configuration.
+    pub fn validate_render_compat(&self, render: &RenderConfig) -> Result<()> {
+        match render.tier {
+            RenderTierKind::LowRamMonoPage => {
+                ensure!(
+                    self.pixel_format == DisplayPixelFormat::Mono1,
+                    "display.pixel_format ({:?}) is incompatible with render.tier `low-ram-mono-page` (requires mono1)",
+                    self.pixel_format
+                );
+                ensure!(
+                    !self.dma && !self.external_ram && !self.hw_accel,
+                    "low-ram-mono-page must not enable display.dma, display.external_ram, or display.hw_accel"
+                );
+            }
+            RenderTierKind::LowRamStrip => {
+                ensure!(
+                    !self.dma,
+                    "display.dma is incompatible with render.tier `low-ram-strip`"
+                );
+                ensure!(
+                    !self.external_ram,
+                    "display.external_ram is incompatible with render.tier `low-ram-strip`"
+                );
+                ensure!(
+                    !self.hw_accel,
+                    "display.hw_accel is incompatible with render.tier `low-ram-strip`"
+                );
+            }
+            RenderTierKind::AccelPsramDma => {
+                ensure!(
+                    self.dma,
+                    "render.tier `accel-psram-dma` requires display.dma = true"
+                );
+                ensure!(
+                    self.hw_accel,
+                    "render.tier `accel-psram-dma` requires display.hw_accel = true"
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -164,7 +305,11 @@ pub struct Project {
     pub board: String,
     pub monitor_baud: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<DisplayConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render: Option<RenderConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pins: Option<pins::PinOverrides>,
 }
 
 impl Project {
@@ -183,8 +328,20 @@ impl Project {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.board == BOARD, "Only {BOARD} is supported");
         ensure!(self.monitor_baud > 0, "monitor_baud must be positive");
+        let caps = BoardCapabilities::for_board(&self.board);
+        if let Some(display) = &self.display {
+            display.validate(caps.as_ref())?;
+        }
         if let Some(render) = &self.render {
-            render.validate(BoardCapabilities::for_board(&self.board).as_ref())?;
+            render.validate(caps.as_ref())?;
+        }
+        if let (Some(display), Some(render)) = (&self.display, &self.render) {
+            display.validate_render_compat(render)?;
+        }
+        if let Some(pin_overrides) = &self.pins
+            && let Some(board_pins) = pins::BoardPinMap::for_board(&self.board)
+        {
+            pins::PinTable::resolve(&board_pins, Some(pin_overrides))?;
         }
         Ok(())
     }
@@ -231,28 +388,114 @@ pub fn validate_scaffold_target(dir: &Path, board: &str, init: bool) -> Result<S
     Ok(name.to_owned())
 }
 
+struct ScaffoldLedger {
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl ScaffoldLedger {
+    fn new() -> Self {
+        Self {
+            created_files: Vec::new(),
+            created_dirs: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn create_dir(&mut self, path: &Path) -> Result<()> {
+        fs::create_dir(path)?;
+        self.created_dirs.push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn create_dir_all(&mut self, path: &Path) -> Result<()> {
+        let mut missing = Vec::new();
+        let mut cur = Some(path);
+        while let Some(p) = cur {
+            if p.exists() {
+                break;
+            }
+            missing.push(p.to_path_buf());
+            cur = p.parent().filter(|parent| !parent.as_os_str().is_empty());
+        }
+        for dir in missing.into_iter().rev() {
+            self.create_dir(&dir)?;
+        }
+        Ok(())
+    }
+
+    fn write_new_file(&mut self, path: &Path, data: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let mut file = fs::File::create_new(path)?;
+        self.created_files.push(path.to_path_buf());
+        file.write_all(data)?;
+        Ok(())
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+
+    fn rollback(&mut self) {
+        for path in self.created_files.drain(..).rev() {
+            let _ = fs::remove_file(path);
+        }
+        for path in self.created_dirs.drain(..).rev() {
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+impl Drop for ScaffoldLedger {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.rollback();
+        }
+    }
+}
+
 pub fn scaffold(dir: &Path, board: String, init: bool, ui: bool) -> Result<()> {
+    scaffold_with_injector(dir, board, init, ui, |_| Ok(()))
+}
+
+fn scaffold_with_injector(
+    dir: &Path,
+    board: String,
+    init: bool,
+    ui: bool,
+    mut fail_at: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
     let name = validate_scaffold_target(dir, &board, init)?;
     let config = toml::to_string(&Project {
         board,
         monitor_baud: 115200,
+        display: None,
         render: None,
+        pins: None,
     })?;
+    let mut ledger = ScaffoldLedger::new();
     if !init {
-        fs::create_dir(dir)
+        ledger
+            .create_dir(dir)
             .with_context(|| format!("无法创建项目目录 {}；目标路径必须不存在", dir.display()))?;
     }
-    write_scaffold_files(dir, &name, config, ui).with_context(|| {
-        format!(
-            "写入工程中断，残留路径：{}（未自动删除任何目录，请检查后处理）",
-            dir.display()
-        )
-    })
+    write_scaffold_files_with_ledger(dir, &name, config, ui, &mut ledger, &mut fail_at)
+        .with_context(|| format!("写入工程中断，已自动清理本次新增文件与目录：{}", dir.display()))?;
+    ledger.commit();
+    Ok(())
 }
 
-fn write_scaffold_files(dir: &Path, name: &str, config: String, ui: bool) -> Result<()> {
-    fs::create_dir(dir.join("src"))?;
-    fs::create_dir(dir.join(".cargo"))?;
+fn write_scaffold_files_with_ledger(
+    dir: &Path,
+    name: &str,
+    config: String,
+    ui: bool,
+    ledger: &mut ScaffoldLedger,
+    fail_at: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    ledger.create_dir(&dir.join("src"))?;
+    ledger.create_dir(&dir.join(".cargo"))?;
     let mut manifest = include_str!("../template/manifest.toml").replace("@name@", name);
     if ui {
         manifest
@@ -279,12 +522,13 @@ fn write_scaffold_files(dir: &Path, name: &str, config: String, ui: bool) -> Res
         (".gitignore", "target/\n".into()),
     ];
     if ui {
-        fs::create_dir(dir.join("preview"))?;
+        ledger.create_dir(&dir.join("preview"))?;
         let runtime: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/runtime.rs"));
         for &(path, source) in runtime {
+            fail_at(path)?;
             let dest = dir.join(path);
-            fs::create_dir_all(dest.parent().unwrap())?;
-            fs::write(dest, source)?;
+            ledger.create_dir_all(dest.parent().unwrap())?;
+            ledger.write_new_file(&dest, source.as_bytes())?;
         }
         let mut workspace: toml::Table = toml::from_str(include_str!("../../../Cargo.toml"))?;
         workspace["workspace"]["members"] = toml::Value::try_from(["crates/*"])?;
@@ -308,8 +552,8 @@ fn write_scaffold_files(dir: &Path, name: &str, config: String, ui: bool) -> Res
         ]);
     }
     for (path, data) in files {
-        use std::io::Write;
-        fs::File::create_new(dir.join(path))?.write_all(data.as_bytes())?;
+        fail_at(path)?;
+        ledger.write_new_file(&dir.join(path), data.as_bytes())?;
     }
     Ok(())
 }
@@ -377,6 +621,9 @@ strip_buffer_bytes = 9088
             board: "stm32h7-psram",
             max_sram_bytes: 512 * 1024,
             max_psram_bytes: 8 * 1024 * 1024,
+            max_width: 800,
+            max_height: 480,
+            supported_pixel_formats: &[DisplayPixelFormat::Rgb565, DisplayPixelFormat::Argb8888],
             supports_hw_2d: true,
             supports_async_dma: true,
         };
@@ -389,6 +636,110 @@ strip_buffer_bytes = 9088
             strip_buffer_bytes: 64 * 1024,
         };
         assert!(cfg.validate(Some(&custom_caps)).is_ok());
+
+        let display = DisplayConfig {
+            width: 480,
+            height: 320,
+            pixel_format: DisplayPixelFormat::Argb8888,
+            dma: true,
+            external_ram: true,
+            hw_accel: true,
+        };
+        assert!(display.validate(Some(&custom_caps)).is_ok());
+        assert!(display.validate_render_compat(&cfg).is_ok());
+    }
+
+    #[test]
+    fn display_config_profiles_and_field_level_errors() {
+        // 1. Low-RAM OLED profile
+        let oled_toml = r#"
+board = "esp32-c3-devkitm-1"
+monitor_baud = 115200
+
+[display]
+width = 128
+height = 64
+pixel_format = "mono1"
+
+[render]
+tier = "low-ram-mono-page"
+sram_budget_bytes = 2048
+strip_buffer_bytes = 1024
+"#;
+        let oled = Project::from_toml_str(oled_toml).unwrap();
+        assert_eq!(oled.display.unwrap().pixel_format, DisplayPixelFormat::Mono1);
+
+        // 2. SPI color screen profile
+        let spi_toml = r#"
+board = "esp32-c3-devkitm-1"
+monitor_baud = 115200
+
+[display]
+width = 240
+height = 320
+pixel_format = "rgb565"
+
+[render]
+tier = "low-ram-strip"
+sram_budget_bytes = 4096
+strip_buffer_bytes = 2272
+"#;
+        let spi = Project::from_toml_str(spi_toml).unwrap();
+        assert_eq!(spi.display.unwrap().pixel_format, DisplayPixelFormat::Rgb565);
+
+        // Error locates specific field: display.pixel_format mismatch with mono-page
+        let bad_fmt_toml = r#"
+board = "esp32-c3-devkitm-1"
+monitor_baud = 115200
+
+[display]
+width = 128
+height = 64
+pixel_format = "rgb565"
+
+[render]
+tier = "low-ram-mono-page"
+sram_budget_bytes = 2048
+strip_buffer_bytes = 1024
+"#;
+        let err = Project::from_toml_str(bad_fmt_toml)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("display.pixel_format"), "unexpected error: {err}");
+
+        // Error locates specific field: display.external_ram unsupported on esp32-c3
+        let bad_ram_toml = r#"
+board = "esp32-c3-devkitm-1"
+monitor_baud = 115200
+
+[display]
+width = 240
+height = 320
+pixel_format = "rgb565"
+external_ram = true
+"#;
+        let err = Project::from_toml_str(bad_ram_toml)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("display.external_ram"), "unexpected error: {err}");
+
+        // Error locates specific field: display.width exceeds board limit
+        let bad_width_toml = r#"
+board = "esp32-c3-devkitm-1"
+monitor_baud = 115200
+
+[display]
+width = 640
+height = 240
+pixel_format = "rgb565"
+"#;
+        let err = Project::from_toml_str(bad_width_toml)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("display.width"), "unexpected error: {err}");
     }
 
     #[test]
@@ -419,4 +770,106 @@ strip_buffer_bytes = 9088
         assert!(catcat_rs.contains("FramePacer"));
         assert!(catcat_rs.contains("避坑检查清单"));
     }
+
+    #[test]
+    fn scaffold_new_rolls_back_on_write_failure_and_allows_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("demo_new");
+
+        for stage in ["Cargo.toml", "src/main.rs", ".cargo/config.toml"] {
+            let err = scaffold_with_injector(&project_dir, BOARD.into(), false, false, |path| {
+                if path == stage {
+                    anyhow::bail!("injected failure at {path}");
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("已自动清理"));
+            assert!(
+                !project_dir.exists(),
+                "failed `new` at {stage} must remove newly created directory"
+            );
+        }
+
+        // Retry succeeds cleanly after rollback
+        scaffold(&project_dir, BOARD.into(), false, false).unwrap();
+        assert!(project_dir.join("mio.toml").is_file());
+        assert!(project_dir.join("src/main.rs").is_file());
+    }
+
+    #[test]
+    fn scaffold_init_rolls_back_only_created_entries_and_preserves_existing_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("demo_init");
+        fs::create_dir(&project_dir).unwrap();
+
+        let err = scaffold_with_injector(&project_dir, BOARD.into(), true, true, |path| {
+            if path == "src/view.rs" {
+                anyhow::bail!("injected failure at {path}");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("已自动清理"));
+        assert!(project_dir.is_dir(), "existing dir for `init` must remain");
+        assert!(
+            fs::read_dir(&project_dir).unwrap().next().is_none(),
+            "all newly created files and subdirs must be removed"
+        );
+
+        // Retry succeeds cleanly
+        scaffold(&project_dir, BOARD.into(), true, true).unwrap();
+        assert!(project_dir.join("src/view.rs").is_file());
+    }
+
+    #[test]
+    fn scaffold_conflict_preserves_user_file_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("demo_conflict");
+        fs::create_dir(&project_dir).unwrap();
+        let user_file = project_dir.join("mio.toml");
+        let original = b"user-owned-bytes\x00\xff";
+        fs::write(&user_file, original).unwrap();
+
+        assert!(scaffold(&project_dir, BOARD.into(), true, false).is_err());
+        assert_eq!(fs::read(&user_file).unwrap(), original);
+    }
 }
+
+pub mod asset_arena;
+
+pub mod bundle;
+
+pub mod bundle_swap;
+
+pub mod gfx_deps;
+
+pub mod config_commit;
+
+pub mod multi_image;
+
+pub mod hw_test_plan;
+
+pub mod asset_uid;
+
+pub mod compact_event;
+
+pub mod fat_image;
+
+pub mod ram_budget;
+
+pub mod flash_diff;
+
+pub mod snapshot;
+
+pub mod template_check;
+
+pub mod partition;
+
+mod diagnostics;
+
+pub mod template_diff;
+
+pub mod repro;
+
+pub mod link_map;

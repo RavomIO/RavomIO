@@ -132,6 +132,173 @@ pub trait InputSource {
     fn poll_event(&mut self) -> Result<Option<PalEvent>, Self::Error>;
 }
 
+/// Platform policy governing text/caret cursor blinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum CursorBlinkPolicy {
+    /// Cursor blinking is disabled; no periodic redraws are scheduled.
+    Disabled,
+    /// Full blink cycle in milliseconds (`on` for the first half, `off` for the second half).
+    /// A `period_ms` of `0` is treated as disabled.
+    Periodic { period_ms: u32 },
+}
+
+impl CursorBlinkPolicy {
+    /// Returns `true` when periodic cursor blinking is active.
+    #[inline]
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Periodic { period_ms } if period_ms > 0)
+    }
+
+    /// Returns the active full blink cycle in milliseconds, or `None` when disabled.
+    #[inline]
+    pub const fn period_ms(self) -> Option<u32> {
+        match self {
+            Self::Periodic { period_ms } if period_ms > 0 => Some(period_ms),
+            _ => None,
+        }
+    }
+
+    /// Returns whether the cursor should be drawn at `elapsed_ms` since focus/edit.
+    ///
+    /// Unfocused cursors are always hidden; when blinking is disabled, focused cursors stay visible.
+    #[inline]
+    pub const fn cursor_visible(self, focused: bool, elapsed_ms: u32) -> bool {
+        if !focused {
+            return false;
+        }
+        match self {
+            Self::Periodic { period_ms } if period_ms > 0 => {
+                let half = if period_ms / 2 > 0 {
+                    period_ms / 2
+                } else {
+                    1
+                };
+                (elapsed_ms % period_ms) < half
+            }
+            _ => true,
+        }
+    }
+
+    /// Milliseconds until the next cursor blink transition, or `None` if no periodic redraw is needed.
+    ///
+    /// Returns `None` when unfocused or when blinking is disabled.
+    #[inline]
+    pub const fn next_blink_delay_ms(self, focused: bool, elapsed_ms: u32) -> Option<u32> {
+        if !focused {
+            return None;
+        }
+        match self {
+            Self::Periodic { period_ms } if period_ms > 0 => {
+                let half = if period_ms / 2 > 0 {
+                    period_ms / 2
+                } else {
+                    1
+                };
+                let phase = elapsed_ms % period_ms;
+                if phase < half {
+                    Some(half - phase)
+                } else {
+                    Some(period_ms - phase)
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Platform-injected interaction timing policy (double-click interval & cursor blink period).
+///
+/// Widgets and input trackers consume this policy instead of hard-coding timing constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct InteractionTiming {
+    /// Maximum elapsed milliseconds between two clicks to be classified as a double-click.
+    /// Comparisons are inclusive (`elapsed_ms <= double_click_interval_ms`).
+    pub double_click_interval_ms: u32,
+    /// Cursor blink policy (periodic or disabled).
+    pub cursor_blink: CursorBlinkPolicy,
+}
+
+impl InteractionTiming {
+    /// Default interaction timing: 500 ms double-click, 1000 ms blink cycle.
+    pub const DEFAULT: Self = Self {
+        double_click_interval_ms: 500,
+        cursor_blink: CursorBlinkPolicy::Periodic { period_ms: 1000 },
+    };
+
+    /// Returns a copy with cursor blinking disabled.
+    #[inline]
+    pub const fn with_blink_disabled(mut self) -> Self {
+        self.cursor_blink = CursorBlinkPolicy::Disabled;
+        self
+    }
+
+    /// Returns a copy with the specified double-click interval in milliseconds.
+    #[inline]
+    pub const fn with_double_click_interval_ms(mut self, interval_ms: u32) -> Self {
+        self.double_click_interval_ms = interval_ms;
+        self
+    }
+
+    /// Returns a copy with the specified cursor blink period in milliseconds (`0` disables blinking).
+    #[inline]
+    pub const fn with_cursor_blink_period_ms(mut self, period_ms: u32) -> Self {
+        self.cursor_blink = if period_ms == 0 {
+            CursorBlinkPolicy::Disabled
+        } else {
+            CursorBlinkPolicy::Periodic { period_ms }
+        };
+        self
+    }
+}
+
+impl Default for InteractionTiming {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Deterministic double-click classifier driven by platform [`InteractionTiming`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DoubleClickDetector {
+    last_click_ms: Option<u32>,
+}
+
+impl DoubleClickDetector {
+    /// Creates a new detector with no prior click recorded.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            last_click_ms: None,
+        }
+    }
+
+    /// Resets any pending first click.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.last_click_ms = None;
+    }
+
+    /// Records a click at `now_ms` and returns `true` if it completes a double-click
+    /// (`elapsed_ms(now_ms, prev) <= timing.double_click_interval_ms`).
+    ///
+    /// When a double-click fires, the pending first click is cleared so a third rapid click
+    /// starts a fresh sequence.
+    #[inline]
+    pub fn record_click(&mut self, now_ms: u32, timing: InteractionTiming) -> bool {
+        if let Some(prev) = self.last_click_ms
+            && elapsed_ms(now_ms, prev) <= timing.double_click_interval_ms
+        {
+            self.last_click_ms = None;
+            return true;
+        }
+        self.last_click_ms = Some(now_ms);
+        false
+    }
+}
+
 /// Unified Platform Abstraction Layer binding display sink, non-blocking input, and timer.
 pub trait Pal {
     /// Concrete display sink (`DisplaySink<P>` or `MonoPageSink`).
@@ -150,6 +317,11 @@ pub trait Pal {
 
     /// Polls the next pending hardware or window event without blocking.
     fn poll_event(&mut self) -> Result<Option<PalEvent>, Self::InputError>;
+
+    /// Platform-injected interaction timing policy (double-click interval & cursor blink).
+    fn interaction_timing(&self) -> InteractionTiming {
+        InteractionTiming::DEFAULT
+    }
 }
 
 /// Custom `#![no_std]` error enum unifying display and input failures without requiring `std`.
@@ -573,5 +745,77 @@ where
             return Ok(Some(ev));
         }
         self.secondary.poll_event()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_click_before_at_and_after_threshold() {
+        let timing = InteractionTiming::DEFAULT.with_double_click_interval_ms(300);
+
+        // Before threshold (299 ms)
+        let mut d = DoubleClickDetector::new();
+        assert!(!d.record_click(1_000, timing));
+        assert!(d.record_click(1_299, timing));
+        // Third click starts a fresh sequence
+        assert!(!d.record_click(1_350, timing));
+
+        // Exactly at threshold (300 ms)
+        let mut d = DoubleClickDetector::new();
+        assert!(!d.record_click(1_000, timing));
+        assert!(d.record_click(1_300, timing));
+
+        // After threshold (301 ms)
+        let mut d = DoubleClickDetector::new();
+        assert!(!d.record_click(1_000, timing));
+        assert!(!d.record_click(1_301, timing));
+        // Subsequent click within 300 ms of the second click still triggers
+        assert!(d.record_click(1_601, timing));
+
+        // Wrap-around across u32::MAX
+        let mut d = DoubleClickDetector::new();
+        let start = u32::MAX - 100;
+        assert!(!d.record_click(start, timing));
+        assert!(d.record_click(start.wrapping_add(300), timing));
+    }
+
+    #[test]
+    fn cursor_blink_unfocused_or_disabled_schedules_no_redraw() {
+        let periodic = CursorBlinkPolicy::Periodic { period_ms: 1000 };
+        assert!(periodic.is_enabled());
+        assert_eq!(periodic.period_ms(), Some(1000));
+        assert!(periodic.cursor_visible(true, 0));
+        assert!(periodic.cursor_visible(true, 499));
+        assert!(!periodic.cursor_visible(true, 500));
+        assert!(!periodic.cursor_visible(true, 999));
+        assert_eq!(periodic.next_blink_delay_ms(true, 0), Some(500));
+        assert_eq!(periodic.next_blink_delay_ms(true, 200), Some(300));
+        assert_eq!(periodic.next_blink_delay_ms(true, 500), Some(500));
+        assert_eq!(periodic.next_blink_delay_ms(true, 750), Some(250));
+
+        // Unfocused: hidden and no periodic redraw
+        assert!(!periodic.cursor_visible(false, 0));
+        assert_eq!(periodic.next_blink_delay_ms(false, 0), None);
+        assert_eq!(periodic.next_blink_delay_ms(false, 500), None);
+
+        // Disabled (explicit or period_ms == 0): visible when focused, no periodic redraw
+        for disabled in [
+            CursorBlinkPolicy::Disabled,
+            CursorBlinkPolicy::Periodic { period_ms: 0 },
+        ] {
+            assert!(!disabled.is_enabled());
+            assert_eq!(disabled.period_ms(), None);
+            assert!(disabled.cursor_visible(true, 0));
+            assert!(disabled.cursor_visible(true, 750));
+            assert!(!disabled.cursor_visible(false, 0));
+            assert_eq!(disabled.next_blink_delay_ms(true, 0), None);
+            assert_eq!(disabled.next_blink_delay_ms(false, 0), None);
+        }
+
+        let timing_disabled = InteractionTiming::DEFAULT.with_cursor_blink_period_ms(0);
+        assert_eq!(timing_disabled.cursor_blink, CursorBlinkPolicy::Disabled);
     }
 }
