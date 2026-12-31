@@ -438,6 +438,219 @@ impl FramePacer {
     }
 }
 
+/// Bitmask of hardware wake sources required or supported across sleep states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct WakeSources(u8);
+
+impl WakeSources {
+    /// No wake sources.
+    pub const NONE: Self = Self(0);
+    /// Button, key matrix, encoder, or touch interrupt wake source.
+    pub const INPUT: Self = Self(1 << 0);
+    /// Deferred persistence / Flash flush timer wake source.
+    pub const PERSIST: Self = Self(1 << 1);
+    /// Backlight fade / PWM timer wake source.
+    pub const BACKLIGHT: Self = Self(1 << 2);
+    /// BLE / USB / serial communication wake source.
+    pub const COMMS: Self = Self(1 << 3);
+    /// General periodic or one-shot timer wake source.
+    pub const TIMER: Self = Self(1 << 4);
+    /// All defined wake sources.
+    pub const ALL: Self = Self(0b0001_1111);
+
+    /// Returns the union of `self` and `other`.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `true` if `self` supports every wake source in `required`.
+    #[inline]
+    pub const fn contains(self, required: Self) -> bool {
+        (self.0 & required.0) == required.0
+    }
+
+    /// Raw bit representation.
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+/// Power sleep depth selected by [`SleepPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum SleepDepth {
+    /// Stay awake (deadline is shorter than the recovery cost of available sleep states).
+    Active,
+    /// Shallow sleep with fast recovery (conservative default when board specs are absent).
+    Light,
+    /// Deep sleep with lower idle current but higher minimum residency and exit latency.
+    Deep,
+}
+
+/// Board-provided timing and wake-source capability for a single sleep depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SleepStateSpec {
+    /// Sleep depth described by this entry.
+    pub depth: SleepDepth,
+    /// Minimum duration (in ticks) required to amortize entry/exit overhead.
+    pub min_residency_ticks: u64,
+    /// Recovery / resume latency (in ticks) subtracted from the deadline before sleeping.
+    pub exit_latency_ticks: u64,
+    /// Hardware wake sources that remain functional in this sleep depth.
+    pub wake_sources: WakeSources,
+}
+
+impl SleepStateSpec {
+    /// Returns `true` if this state can satisfy `deadline_ticks` and `required_sources`
+    /// without waking late after recovery.
+    #[inline]
+    pub const fn can_enter(&self, deadline_ticks: Option<u64>, required_sources: WakeSources) -> bool {
+        if !self.wake_sources.contains(required_sources) {
+            return false;
+        }
+        match deadline_ticks {
+            None => true,
+            Some(deadline) => {
+                deadline >= self.min_residency_ticks && deadline >= self.exit_latency_ticks
+            }
+        }
+    }
+}
+
+/// Result of [`SleepPolicy::select`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SleepPlan {
+    /// Selected power state depth.
+    pub depth: SleepDepth,
+    /// Ticks to remain asleep before waking to begin recovery (`None` = wait for event only).
+    ///
+    /// When `Some(ticks)`, `ticks + exit_latency_ticks <= deadline_ticks` so recovery finishes
+    /// without missing the deadline.
+    pub sleep_ticks: Option<u64>,
+    /// Recovery latency (in ticks) accounted for in this plan.
+    pub exit_latency_ticks: u64,
+}
+
+impl SleepPlan {
+    /// Simulated wake-plus-recovery completion time relative to sleep entry.
+    #[inline]
+    pub const fn ready_at_ticks(&self) -> Option<u64> {
+        match self.sleep_ticks {
+            Some(ticks) => Some(ticks.saturating_add(self.exit_latency_ticks)),
+            None => None,
+        }
+    }
+}
+
+/// Separates idle power-state selection from platform sleep entry/resume mechanics.
+///
+/// Boards without reliable latency/residency data should use [`Self::conservative`], which
+/// always stays on [`SleepDepth::Light`] rather than risking missed deadlines in deep sleep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SleepPolicy {
+    light: Option<SleepStateSpec>,
+    deep: Option<SleepStateSpec>,
+}
+
+impl Default for SleepPolicy {
+    #[inline]
+    fn default() -> Self {
+        Self::conservative()
+    }
+}
+
+impl SleepPolicy {
+    /// Conservative policy with no board specs: avoids deep sleep and defaults to light sleep.
+    #[inline]
+    pub const fn conservative() -> Self {
+        Self {
+            light: None,
+            deep: None,
+        }
+    }
+
+    /// Creates a policy from optional board specifications for light and deep sleep.
+    #[inline]
+    pub const fn new(light: Option<SleepStateSpec>, deep: Option<SleepStateSpec>) -> Self {
+        Self { light, deep }
+    }
+
+    /// Selects the deepest safe sleep state for the nearest deadline and required wake sources.
+    pub const fn select(
+        &self,
+        deadline_ticks: Option<u64>,
+        required_sources: WakeSources,
+    ) -> SleepPlan {
+        if let Some(0) = deadline_ticks {
+            return SleepPlan {
+                depth: SleepDepth::Active,
+                sleep_ticks: Some(0),
+                exit_latency_ticks: 0,
+            };
+        }
+
+        if let Some(deep) = self.deep
+            && deep.can_enter(deadline_ticks, required_sources)
+        {
+            let sleep_ticks = match deadline_ticks {
+                Some(d) => Some(d.saturating_sub(deep.exit_latency_ticks)),
+                None => None,
+            };
+            return SleepPlan {
+                depth: SleepDepth::Deep,
+                sleep_ticks,
+                exit_latency_ticks: deep.exit_latency_ticks,
+            };
+        }
+
+        if let Some(light) = self.light {
+            if light.wake_sources.contains(required_sources) {
+                match deadline_ticks {
+                    None => {
+                        return SleepPlan {
+                            depth: SleepDepth::Light,
+                            sleep_ticks: None,
+                            exit_latency_ticks: light.exit_latency_ticks,
+                        };
+                    }
+                    Some(d) if d >= light.exit_latency_ticks => {
+                        return SleepPlan {
+                            depth: SleepDepth::Light,
+                            sleep_ticks: Some(d.saturating_sub(light.exit_latency_ticks)),
+                            exit_latency_ticks: light.exit_latency_ticks,
+                        };
+                    }
+                    Some(_) => {
+                        return SleepPlan {
+                            depth: SleepDepth::Active,
+                            sleep_ticks: Some(0),
+                            exit_latency_ticks: 0,
+                        };
+                    }
+                }
+            }
+            return SleepPlan {
+                depth: SleepDepth::Active,
+                sleep_ticks: Some(0),
+                exit_latency_ticks: 0,
+            };
+        }
+
+        // No reliable board data: conservatively use light sleep without assuming deep sleep.
+        SleepPlan {
+            depth: SleepDepth::Light,
+            sleep_ticks: deadline_ticks,
+            exit_latency_ticks: 0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,5 +973,63 @@ mod tests {
             pacer.schedule(false, persist.remaining_ticks(1_570_000)),
             (FrameMode::Idle, 20_000)
         );
+    }
+
+    #[test]
+    fn sleep_policy_conservative_without_board_data() {
+        let policy = SleepPolicy::conservative();
+        let plan = policy.select(Some(2_000_000), WakeSources::PERSIST);
+        assert_eq!(plan.depth, SleepDepth::Light);
+        assert_eq!(plan.sleep_ticks, Some(2_000_000));
+        assert_eq!(plan.exit_latency_ticks, 0);
+        assert_eq!(plan.ready_at_ticks(), Some(2_000_000));
+    }
+
+    #[test]
+    fn sleep_policy_virtual_clock_key_poll_persist_and_unavailable_wake_source() {
+        let light = SleepStateSpec {
+            depth: SleepDepth::Light,
+            min_residency_ticks: 2_000,
+            exit_latency_ticks: 500,
+            wake_sources: WakeSources::INPUT
+                .union(WakeSources::TIMER)
+                .union(WakeSources::PERSIST)
+                .union(WakeSources::COMMS),
+        };
+        let deep = SleepStateSpec {
+            depth: SleepDepth::Deep,
+            min_residency_ticks: 100_000,
+            exit_latency_ticks: 15_000,
+            wake_sources: WakeSources::INPUT.union(WakeSources::PERSIST),
+        };
+        let policy = SleepPolicy::new(Some(light), Some(deep));
+
+        // 1. Imminent key poll deadline (5 ms): too short for deep sleep residency (100 ms),
+        //    so pick light sleep and subtract 500 us exit latency => zero lateness.
+        let key_deadline = 5_000;
+        let plan_key = policy.select(Some(key_deadline), WakeSources::INPUT.union(WakeSources::TIMER));
+        assert_eq!(plan_key.depth, SleepDepth::Light);
+        assert_eq!(plan_key.sleep_ticks, Some(4_500));
+        assert!(plan_key.ready_at_ticks().unwrap() <= key_deadline);
+
+        // 2. Distant persistence deadline (1.5 s) with supported wake source:
+        //    pick deep sleep and wake 15 ms early so recovery finishes right on time.
+        let persist_deadline = 1_500_000;
+        let plan_persist = policy.select(Some(persist_deadline), WakeSources::PERSIST);
+        assert_eq!(plan_persist.depth, SleepDepth::Deep);
+        assert_eq!(plan_persist.sleep_ticks, Some(1_485_000));
+        assert_eq!(plan_persist.ready_at_ticks(), Some(persist_deadline));
+
+        // 3. Distant deadline requiring COMMS wake source unavailable in deep sleep:
+        //    fall back to light sleep, still recovering with zero lateness.
+        let plan_comms = policy.select(Some(persist_deadline), WakeSources::COMMS);
+        assert_eq!(plan_comms.depth, SleepDepth::Light);
+        assert_eq!(plan_comms.sleep_ticks, Some(1_499_500));
+        assert_eq!(plan_comms.ready_at_ticks(), Some(persist_deadline));
+
+        // 4. Deadline shorter than light sleep exit latency (300 us < 500 us): stay active.
+        let plan_tight = policy.select(Some(300), WakeSources::TIMER);
+        assert_eq!(plan_tight.depth, SleepDepth::Active);
+        assert_eq!(plan_tight.sleep_ticks, Some(0));
     }
 }
