@@ -1,3 +1,4 @@
+mod explain;
 mod terminal;
 mod timings;
 
@@ -31,6 +32,7 @@ const AFTER_HELP: &str = "\
 
   排障与维护
     mio doctor [--json]     检查主机工具链与 RV32 编译目标
+    mio explain [--save]    解释触发重编译的原因（可选保存基线快照）
     mio clean               清理 Cargo 构建产物（不删除工程源码）
 
 退出码：
@@ -123,6 +125,20 @@ enum Action {
     /// 检查主机工具链与编译目标（不会自动安装或修改系统）
     Doctor {
         /// 以带版本号的 JSON 文档输出检查结果
+        #[arg(long)]
+        json: bool,
+    },
+    /// 解释触发重编译的原因（对比 .mio/explain-snapshot.json 基线快照）
+    Explain {
+        /// 启用 CATCAT ST7789 屏幕与实体按键特性
+        #[arg(long)]
+        catcat: bool,
+        #[arg(long)]
+        release: bool,
+        /// 将当前构建输入指纹保存为新的基线快照
+        #[arg(long)]
+        save: bool,
+        /// 以带版本号的 JSON 文档输出诊断报告
         #[arg(long)]
         json: bool,
     },
@@ -873,6 +889,29 @@ fn run_cli() -> Result<()> {
         Action::Preview => run_preview_or_sim(None),
         Action::Sim { speed } => run_preview_or_sim(Some(speed)),
         Action::Doctor { json } => run_doctor(json),
+        Action::Explain {
+            catcat,
+            release,
+            save,
+            json,
+        } => {
+            let project = load_project_guided()?;
+            let cwd = env::current_dir()?;
+            let profile = if release { "release" } else { "dev" };
+            let snap_path = explain::snapshot_path(&cwd);
+            let prev = explain::load_snapshot(&snap_path)?;
+            let curr = explain::collect_snapshot(&cwd, &project.board, TARGET, profile, catcat);
+            if save {
+                explain::save_snapshot(&snap_path, &curr)?;
+            }
+            let report = explain::build_report(&curr, prev.as_ref(), &[], save);
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print!("{}", explain::format_human_report(&report));
+            }
+            Ok(())
+        }
         Action::Build {
             release,
             catcat,
