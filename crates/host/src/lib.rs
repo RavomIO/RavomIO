@@ -839,3 +839,5 @@ use ravomio_ui::pal::{CursorBlinkPolicy, DoubleClickDetector};
 pub mod texture_delta;
 
 pub mod relayout_diag;
+
+pub mod asset_pipeline;
