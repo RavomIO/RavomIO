@@ -1,3 +1,4 @@
+mod device;
 mod explain;
 mod terminal;
 mod timings;
