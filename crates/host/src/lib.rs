@@ -11,8 +11,11 @@
 //! - [`run_window`]: cross-platform Wayland / X11 / Windows / macOS interactive simulator host.
 
 pub mod hot_reload;
+pub mod ime;
 #[cfg(target_os = "linux")]
 pub mod linux_fb;
+
+pub use ime::{ImeEvent, ImeSession, ImeTransition};
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -335,6 +338,7 @@ pub struct OsPal {
     epoch: Instant,
     virtual_ms: Option<u32>,
     events: VecDeque<PalEvent>,
+    ime: ImeSession,
 }
 
 impl OsPal {
@@ -345,6 +349,7 @@ impl OsPal {
             epoch: Instant::now(),
             virtual_ms: None,
             events: VecDeque::with_capacity(32),
+            ime: ImeSession::new(),
         }
     }
 
@@ -355,6 +360,7 @@ impl OsPal {
             epoch: Instant::now(),
             virtual_ms: Some(initial_ms),
             events: VecDeque::with_capacity(32),
+            ime: ImeSession::new(),
         }
     }
 
@@ -386,7 +392,26 @@ impl OsPal {
     /// Switches the virtual panel resolution and queues a full [`PalEvent::RedrawRequested`].
     pub fn set_panel_size(&mut self, width: i32, height: i32) {
         self.fb.resize_panel(width, height);
+        self.ime.on_resize();
         self.events.push_back(PalEvent::RedrawRequested);
+    }
+
+    /// Immutable access to the host IME session.
+    #[inline]
+    pub fn ime(&self) -> &ImeSession {
+        &self.ime
+    }
+
+    /// Mutable access to the host IME session.
+    #[inline]
+    pub fn ime_mut(&mut self) -> &mut ImeSession {
+        &mut self.ime
+    }
+
+    /// Injects an [`ImeEvent`] into the host IME session for headless tests.
+    #[inline]
+    pub fn inject_ime(&mut self, session_id: u64, event: ImeEvent) -> ImeTransition {
+        self.ime.apply(session_id, event)
     }
 }
 
@@ -594,6 +619,7 @@ where
                 }
                 WindowEvent::Resized(sz) => {
                     self.win_size = (sz.width.max(1), sz.height.max(1));
+                    self.pal.ime_mut().on_resize();
                     self.pal.push_event(PalEvent::RedrawRequested);
                     if let Some(w) = self.window.as_ref() {
                         w.request_redraw();
