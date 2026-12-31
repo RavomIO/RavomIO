@@ -10,6 +10,78 @@
 //! - [`OsPal`]: desktop [`Pal`] implementation with monotonic `Instant` timer and event queue.
 //! - [`run_window`]: cross-platform Wayland / X11 / Windows / macOS interactive simulator host.
 
+pub mod trace_overhead;
+pub mod perfetto;
+pub mod a11y_driver;
+pub mod visibility;
+pub use visibility::{PresentPlan, VisibilityController, VisibilityMetrics, VisibilityState};
+pub mod offscreen;
+pub mod parallel_strips;
+pub mod env_invalidation;
+pub mod input;
+pub mod ime;
+pub use ime::{ImeEvent, ImeSession, ImeTransition};
+pub mod clipboard;
+pub mod keymap;
+pub mod export;
+pub mod golden;
+pub mod a11y_diff;
+pub mod test_env;
+pub mod frame_budget;
+pub mod frame_debugger;
+pub mod present_bench;
+pub mod split_pane;
+pub mod diag_panel;
+pub mod session_theme;
+pub mod bgra_frame;
+pub mod preview_text_scale;
+pub mod input_batch;
+pub mod present_eval;
+pub mod lifecycle;
+pub mod strip_buffer_sim;
+pub mod image_cost;
+pub mod shared_frame;
+pub mod event_loop;
+use ravomio_ui::pal::{InteractionTiming, Pal, PalEvent};
+use ravomio_ui::pal::{CursorBlinkPolicy, DoubleClickDetector};
+pub mod texture_delta;
+pub mod relayout_diag;
+pub mod asset_pipeline;
+pub mod task_dag;
+pub mod task_progress;
+pub mod sched_trace;
+pub mod event_sim;
+pub mod repaint_boundary;
+pub mod keyboard;
+pub mod pseudo_l10n;
+pub mod designer_undo;
+pub mod dep_graph;
+pub mod led_lcd_jitter;
+pub mod flash_irq_latency;
+pub mod event_prof;
+pub mod trace_channel;
+pub mod fs_gc;
+pub mod timeline;
+pub mod preview_stub;
+pub mod idling_resource;
+pub mod skip_report;
+pub mod hotspot_sourcemap;
+pub mod heatmap;
+pub mod anim_regression;
+pub mod touch_calibration;
+pub mod input_trace;
+pub mod spi_bus;
+pub mod jitter;
+pub mod preview;
+pub mod soak;
+pub mod snapshot;
+pub mod trace_shrink;
+pub mod inspector;
+pub mod frame_atlas;
+pub mod sensor_snapshot;
+pub mod clock_sync;
+pub mod optical_latency;
+
 pub mod energy;
 pub mod hot_reload;
 pub mod idle_reclaim;
@@ -34,7 +106,6 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 use ravomio_ui::IRect;
-use ravomio_ui::pal::{Pal, PalEvent};
 use ravomio_ui::pixel::{Rgb565, Xrgb8888};
 use ravomio_ui::render::{DisplaySink, MonoPageSink};
 
@@ -378,6 +449,18 @@ impl OsPal {
     #[inline]
     pub fn push_event(&mut self, event: PalEvent) {
         self.events.push_back(event);
+    }
+
+    /// Returns a snapshot copy of queued [`PalEvent`] items in FIFO order.
+    #[inline]
+    pub fn pending_events(&self) -> Vec<PalEvent> {
+        self.events.iter().copied().collect()
+    }
+
+    /// Replaces the queued [`PalEvent`] items with `events`.
+    #[inline]
+    pub fn replace_pending_events(&mut self, events: Vec<PalEvent>) {
+        self.events = events.into_iter().collect();
     }
 
     /// Immutable access to the virtual display surface.
@@ -767,145 +850,3 @@ fn adler32(data: &[u8]) -> u32 {
     }
     (b << 16) | a
 }
-
-pub mod trace_overhead;
-
-pub mod perfetto;
-
-pub mod a11y_driver;
-
-mod tests {
-    use super::*;
-
-pub mod visibility;
-pub use visibility::{PresentPlan, VisibilityController, VisibilityMetrics, VisibilityState};
-
-pub mod offscreen;
-
-pub mod parallel_strips;
-
-pub mod env_invalidation;
-
-pub mod input;
-
-pub mod ime;
-pub use ime::{ImeEvent, ImeSession, ImeTransition};
-
-pub mod clipboard;
-
-pub mod keymap;
-
-pub mod export;
-
-pub mod golden;
-
-pub mod a11y_diff;
-
-pub mod test_env;
-
-pub mod frame_budget;
-
-pub mod frame_debugger;
-
-pub mod present_bench;
-
-pub mod split_pane;
-
-pub mod diag_panel;
-
-pub mod session_theme;
-
-pub mod bgra_frame;
-
-pub mod preview_text_scale;
-
-pub mod input_batch;
-
-pub mod present_eval;
-
-pub mod lifecycle;
-
-pub mod strip_buffer_sim;
-
-pub mod image_cost;
-
-pub mod shared_frame;
-
-pub mod event_loop;
-
-use ravomio_ui::pal::{InteractionTiming, Pal, PalEvent};
-use ravomio_ui::pal::{CursorBlinkPolicy, DoubleClickDetector};
-
-pub mod texture_delta;
-
-pub mod relayout_diag;
-
-pub mod asset_pipeline;
-
-pub mod task_dag;
-
-pub mod task_progress;
-
-pub mod sched_trace;
-
-pub mod event_sim;
-
-pub mod repaint_boundary;
-
-pub mod keyboard;
-
-pub mod pseudo_l10n;
-
-pub mod designer_undo;
-
-pub mod dep_graph;
-
-pub mod led_lcd_jitter;
-
-pub mod flash_irq_latency;
-
-pub mod event_prof;
-
-pub mod trace_channel;
-
-pub mod fs_gc;
-
-pub mod timeline;
-
-pub mod preview_stub;
-
-pub mod idling_resource;
-
-pub mod skip_report;
-
-pub mod hotspot_sourcemap;
-
-pub mod heatmap;
-
-pub mod anim_regression;
-
-pub mod touch_calibration;
-
-pub mod input_trace;
-
-pub mod spi_bus;
-
-pub mod jitter;
-
-pub mod preview;
-
-pub mod soak;
-
-pub mod snapshot;
-
-pub mod trace_shrink;
-
-pub mod inspector;
-
-pub mod frame_atlas;
-
-pub mod sensor_snapshot;
-
-pub mod clock_sync;
-
-pub mod optical_latency;

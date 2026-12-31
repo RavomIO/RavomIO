@@ -19,6 +19,38 @@
 
 #![no_std]
 
+pub mod dcache;
+pub mod dma_bounce;
+pub mod dma2d;
+pub mod rgb_vsync;
+pub mod flush;
+pub mod flush_wait;
+pub mod pm;
+pub mod retention;
+pub mod stack_hwm;
+pub mod timebase;
+pub mod input_sync;
+pub mod msg;
+pub mod workqueue;
+pub mod log_ratelimit;
+pub mod feedback;
+pub use feedback::GpioFeedback;
+pub mod spi_gap_prof;
+pub mod pwm;
+pub mod input_filter;
+pub mod battery;
+pub mod uart;
+pub mod periodic;
+pub mod pm_lock_audit;
+pub mod wake;
+pub mod heap_probe;
+pub mod boot;
+pub mod vscroll;
+pub mod spi_arbiter;
+pub mod panel_sleep;
+pub mod time;
+pub mod epd;
+
 pub mod isr_queue;
 pub mod runtime;
 pub mod spi_clock;
@@ -2204,71 +2236,3 @@ impl fmt::Display for KeypadPinError {
         }
     }
 }
-
-impl core::error::Error for KeypadPinError {}
-
-pub mod dcache;
-
-pub mod dma_bounce;
-
-pub mod dma2d;
-
-pub mod rgb_vsync;
-
-pub mod flush;
-
-pub mod flush_wait;
-
-pub mod pm;
-
-pub mod retention;
-
-pub mod stack_hwm;
-
-pub mod timebase;
-
-pub mod input_sync;
-
-pub mod msg;
-
-pub mod workqueue;
-
-pub mod log_ratelimit;
-
-pub mod feedback;
-pub use feedback::GpioFeedback;
-
-mod st7789_init_tests {
-    use super::*;
-use core::cell::{Cell, RefCell};
-use embedded_hal::spi::{ErrorType as SpiErrorType, Operation};
-
-pub mod spi_gap_prof;
-
-pub mod pwm;
-
-pub mod input_filter;
-
-pub mod battery;
-
-pub mod uart;
-
-pub mod periodic;
-
-pub mod pm_lock_audit;
-
-pub mod wake;
-
-pub mod heap_probe;
-
-pub mod boot;
-
-pub mod vscroll;
-
-pub mod spi_arbiter;
-
-pub mod panel_sleep;
-
-pub mod time;
-
-pub mod epd;

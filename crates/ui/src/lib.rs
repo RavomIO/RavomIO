@@ -277,7 +277,7 @@ pub use event_queue::{
 };
 
 pub mod slab;
-pub use slab::{DecodeError, DecodePriority, SlabError, SlabLease, SlabPool, SlabStats};
+pub use slab::{DecodeError as SlabDecodeError, DecodePriority, SlabError, SlabLease, SlabPool, SlabStats};
 
 pub mod feedback;
 pub use feedback::{
