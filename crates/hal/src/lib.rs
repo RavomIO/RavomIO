@@ -1934,3 +1934,5 @@ pub mod pwm;
 pub mod input_filter;
 
 pub mod battery;
+
+pub mod uart;
