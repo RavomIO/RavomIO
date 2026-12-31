@@ -867,3 +867,5 @@ mod diagnostics;
 pub mod template_diff;
 
 pub mod repro;
+
+pub mod link_map;
