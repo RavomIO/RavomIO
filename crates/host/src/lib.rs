@@ -796,3 +796,5 @@ pub mod clipboard;
 pub mod keymap;
 
 pub mod export;
+
+pub mod golden;
