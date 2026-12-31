@@ -779,3 +779,5 @@ mod tests {
 
 pub mod visibility;
 pub use visibility::{PresentPlan, VisibilityController, VisibilityMetrics, VisibilityState};
+
+pub mod offscreen;
