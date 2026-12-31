@@ -20,6 +20,7 @@
 #![no_std]
 
 pub mod runtime;
+pub mod vscroll;
 
 use core::convert::Infallible;
 use core::fmt;
@@ -373,6 +374,27 @@ where
     DC: OutputPin<Error = PinErr>,
     RST: OutputPin<Error = PinErr>,
 {
+    /// Configures ST7789 hardware vertical scroll area (`VSCRDEF` `0x33`).
+    pub fn set_vertical_scroll_definition(
+        &mut self,
+        def: vscroll::VerticalScrollDef,
+    ) -> Result<(), HalError<SPI::Error, PinErr>> {
+        self.write_cmd(0x33, &def.to_bytes())
+    }
+
+    /// Sets ST7789 hardware vertical scroll start address (`VSCSAD` `0x37`).
+    pub fn set_vertical_scroll_start(
+        &mut self,
+        vsp: u16,
+    ) -> Result<(), HalError<SPI::Error, PinErr>> {
+        self.write_cmd(0x37, &vscroll::vscsad_bytes(vsp))
+    }
+
+    /// Exits ST7789 hardware vertical scroll mode back to normal display mode (`NORON` `0x13`).
+    pub fn exit_vertical_scroll(&mut self) -> Result<(), HalError<SPI::Error, PinErr>> {
+        self.write_cmd(0x13, &[])
+    }
+
     /// Resets and initializes the ST7789 into 16-bit RGB565 active display mode.
     pub fn init(&mut self, delay: &mut impl DelayNs) -> Result<(), HalError<SPI::Error, PinErr>> {
         self.rst.set_low().map_err(HalError::Pin)?;
