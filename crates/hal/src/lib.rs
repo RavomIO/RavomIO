@@ -1893,3 +1893,5 @@ impl core::error::Error for KeypadPinError {}
 pub mod dcache;
 
 pub mod dma_bounce;
+
+pub mod dma2d;
