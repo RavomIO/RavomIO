@@ -1936,3 +1936,5 @@ pub mod input_filter;
 pub mod battery;
 
 pub mod uart;
+
+pub mod periodic;
