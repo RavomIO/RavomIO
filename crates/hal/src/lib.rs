@@ -19,6 +19,7 @@
 
 #![no_std]
 
+pub mod msg;
 pub mod runtime;
 
 use core::convert::Infallible;
