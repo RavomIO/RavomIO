@@ -12,6 +12,7 @@ pub mod declarative;
 pub mod font;
 pub mod icon;
 pub mod icons;
+pub mod layers;
 pub mod motion;
 pub mod pal;
 pub mod pixel;
@@ -23,6 +24,10 @@ pub mod ui;
 
 pub use crate::icons::{
     Category as IconCategory, IconName, Placement as IconPlacement, Shape as IconShape,
+};
+pub use layers::{
+    LayerBlendMode, LayerCaps, LayerComposeStats, LayerFallbackReason, LayerFormat, LayerSurface,
+    composite_layers_or_fallback, validate_layers,
 };
 pub use accel::{
     AccelStats, AcceleratedStripBuffer, AsyncDisplaySink, ChromArt2dSim, DmaFrameStats, HwAccel2d,
