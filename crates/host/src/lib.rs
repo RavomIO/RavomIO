@@ -798,3 +798,5 @@ pub mod keymap;
 pub mod export;
 
 pub mod golden;
+
+pub mod a11y_diff;
