@@ -1891,3 +1891,5 @@ impl fmt::Display for KeypadPinError {
 impl core::error::Error for KeypadPinError {}
 
 pub mod dcache;
+
+pub mod dma_bounce;
