@@ -653,20 +653,52 @@ pub trait StreamingDisplaySink: AsyncDisplaySink<Rgb565> {
     fn write_window_strip(&mut self, pixels: &[Rgb565]) -> Result<DmaDispatch, Self::Error>;
 }
 
+/// Error returned by checked single-window streaming helpers when the strip buffer cannot hold
+/// a single row of the clipped window, or when the underlying display sink fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum StreamStripError<E> {
+    /// The available strip budget (`available` pixels per buffer) is smaller than the clipped
+    /// window width (`required` pixels); no SPI commands or pixels were sent.
+    InsufficientBudget {
+        /// Minimum pixels required to stream one full row of the clipped window.
+        required: usize,
+        /// Available pixels per buffer.
+        available: usize,
+    },
+    /// Error returned by the underlying display sink or bus.
+    Sink(E),
+}
+
+impl<E: fmt::Display> fmt::Display for StreamStripError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InsufficientBudget {
+                required,
+                available,
+            } => write!(
+                f,
+                "insufficient strip budget: required {required} px, available {available} px"
+            ),
+            Self::Sink(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> core::error::Error for StreamStripError<E> {}
+
 /// Streams a single dirty `rect` across multiple strips inside ONE `CASET + RASET + RAMWR` window
-/// using ping-pong double buffers (`buf_a`, `buf_b`) over any [`StreamingDisplaySink`].
+/// using ping-pong double buffers (`buf_a`, `buf_b`) over any [`StreamingDisplaySink`], returning
+/// [`StreamStripError::InsufficientBudget`] before issuing any bus command if `min(buf_a.len(), buf_b.len()) < clipped.width()`.
 ///
-/// - Strip height is chosen via [`adaptive_chunk_rows`] so narrow dirty rects (e.g. a `47 × 42`
-///   key dock inside a `3,408`-pixel buffer) flush in a single burst.
-/// - CPU rendering of strip `N + 1` overlaps DMA transmission of strip `N`.
-/// - Strips handled synchronously via [`DmaDispatch::DirectFifo`] skip redundant waits/swaps.
-pub fn stream_strips_ping_pong<S, F>(
+/// An empty clipped rectangle is a successful no-op returning `Ok(StreamWindowStats::default())`.
+pub fn try_stream_strips_ping_pong<S, F>(
     sink: &mut S,
     rect: IRect,
     buf_a: &mut [Rgb565],
     buf_b: &mut [Rgb565],
     mut render_strip: F,
-) -> Result<StreamWindowStats, S::Error>
+) -> Result<StreamWindowStats, StreamStripError<S::Error>>
 where
     S: StreamingDisplaySink,
     F: FnMut(IRect, &mut [Rgb565]),
@@ -679,10 +711,13 @@ where
     let width = clipped.width() as usize;
     let height = clipped.height() as usize;
     if budget < width {
-        return Ok(StreamWindowStats::default());
+        return Err(StreamStripError::InsufficientBudget {
+            required: width,
+            available: budget,
+        });
     }
 
-    let opened = sink.begin_window(clipped)?;
+    let opened = sink.begin_window(clipped).map_err(StreamStripError::Sink)?;
     if opened.is_empty() {
         return Ok(StreamWindowStats::default());
     }
@@ -706,16 +741,18 @@ where
             render_strip(stripe, &mut buf_b[..pixel_count]);
             if dma_in_flight {
                 stats.overlapped_strips += 1;
-                sink.wait_dma_idle()?;
+                sink.wait_dma_idle().map_err(StreamStripError::Sink)?;
             }
-            sink.write_window_strip(&buf_b[..pixel_count])?
+            sink.write_window_strip(&buf_b[..pixel_count])
+                .map_err(StreamStripError::Sink)?
         } else {
             render_strip(stripe, &mut buf_a[..pixel_count]);
             if dma_in_flight {
                 stats.overlapped_strips += 1;
-                sink.wait_dma_idle()?;
+                sink.wait_dma_idle().map_err(StreamStripError::Sink)?;
             }
-            sink.write_window_strip(&buf_a[..pixel_count])?
+            sink.write_window_strip(&buf_a[..pixel_count])
+                .map_err(StreamStripError::Sink)?
         };
 
         stats.strips += 1;
@@ -738,10 +775,38 @@ where
     }
 
     if dma_in_flight {
-        sink.wait_dma_idle()?;
+        sink.wait_dma_idle().map_err(StreamStripError::Sink)?;
     }
 
     Ok(stats)
+}
+
+/// Streams a single dirty `rect` across multiple strips inside ONE `CASET + RASET + RAMWR` window
+/// using ping-pong double buffers (`buf_a`, `buf_b`) over any [`StreamingDisplaySink`].
+///
+/// - Strip height is chosen via [`adaptive_chunk_rows`] so narrow dirty rects (e.g. a `47 × 42`
+///   key dock inside a `3,408`-pixel buffer) flush in a single burst.
+/// - CPU rendering of strip `N + 1` overlaps DMA transmission of strip `N`.
+/// - Strips handled synchronously via [`DmaDispatch::DirectFifo`] skip redundant waits/swaps.
+///
+/// For callers that must distinguish an empty clip from an undersized strip buffer, use
+/// [`try_stream_strips_ping_pong`].
+pub fn stream_strips_ping_pong<S, F>(
+    sink: &mut S,
+    rect: IRect,
+    buf_a: &mut [Rgb565],
+    buf_b: &mut [Rgb565],
+    render_strip: F,
+) -> Result<StreamWindowStats, S::Error>
+where
+    S: StreamingDisplaySink,
+    F: FnMut(IRect, &mut [Rgb565]),
+{
+    match try_stream_strips_ping_pong(sink, rect, buf_a, buf_b, render_strip) {
+        Ok(stats) => Ok(stats),
+        Err(StreamStripError::InsufficientBudget { .. }) => Ok(StreamWindowStats::default()),
+        Err(StreamStripError::Sink(e)) => Err(e),
+    }
 }
 
 /// Streams all dirty rectangles in `damage` over a [`StreamingDisplaySink`], issuing only ONE
@@ -1025,6 +1090,19 @@ where
     }
 
     /// Streams `rect` inside a single `CASET + RASET + RAMWR` window using ping-pong `Rgb565`
+    /// strip buffers (`buf_a`, `buf_b`), returning [`StreamStripError::InsufficientBudget`] before
+    /// issuing any bus command when `min(buf_a.len(), buf_b.len()) < clipped.width()`.
+    pub fn try_stream_window_ping_pong(
+        &mut self,
+        rect: IRect,
+        buf_a: &mut [Rgb565],
+        buf_b: &mut [Rgb565],
+        render_strip: impl FnMut(IRect, &mut [Rgb565]),
+    ) -> Result<StreamWindowStats, StreamStripError<HalError<DMA::Error, PinErr>>> {
+        try_stream_strips_ping_pong(self, rect, buf_a, buf_b, render_strip)
+    }
+
+    /// Streams `rect` inside a single `CASET + RASET + RAMWR` window using ping-pong `Rgb565`
     /// strip buffers (`buf_a`, `buf_b`).
     pub fn stream_window_ping_pong(
         &mut self,
@@ -1037,19 +1115,17 @@ where
     }
 
     /// Streams `rect` inside a single `CASET + RASET + RAMWR` window using a pixel scratch buffer
-    /// and ping-pong byte DMA TX buffers (`dma_a`, `dma_b`) via [`AsyncSpiDma::start_dma_tx`].
-    ///
-    /// While `dma_a` (or `dma_b`) shifts out over SPI DMA, the CPU renders the next strip into
-    /// `pixel_buf` and encodes big-endian bytes into the alternate DMA buffer. Strips smaller than
-    /// [`DMA_MIN_BYTES`] (`<= 64` B) bypass DMA and flush synchronously via `write_blocking`.
-    pub fn stream_window_bytes_ping_pong(
+    /// and ping-pong byte DMA TX buffers (`dma_a`, `dma_b`) via [`AsyncSpiDma::start_dma_tx`],
+    /// returning [`StreamStripError::InsufficientBudget`] before issuing any bus command when
+    /// `min(pixel_buf.len(), dma_a.len() / 2, dma_b.len() / 2) < clipped.width()`.
+    pub fn try_stream_window_bytes_ping_pong(
         &mut self,
         rect: IRect,
         pixel_buf: &mut [Rgb565],
         dma_a: &mut [u8],
         dma_b: &mut [u8],
         mut render_strip: impl FnMut(IRect, &mut [Rgb565]),
-    ) -> Result<StreamWindowStats, HalError<DMA::Error, PinErr>> {
+    ) -> Result<StreamWindowStats, StreamStripError<HalError<DMA::Error, PinErr>>> {
         let budget = pixel_buf.len().min(dma_a.len() / 2).min(dma_b.len() / 2);
         let clipped = rect.intersect(self.config.bounds());
         if clipped.is_empty() {
@@ -1058,10 +1134,13 @@ where
         let width = clipped.width() as usize;
         let height = clipped.height() as usize;
         if budget < width {
-            return Ok(StreamWindowStats::default());
+            return Err(StreamStripError::InsufficientBudget {
+                required: width,
+                available: budget,
+            });
         }
 
-        self.begin_window(clipped)?;
+        self.begin_window(clipped).map_err(StreamStripError::Sink)?;
         let chunk_rows = adaptive_chunk_rows(budget, width, height);
         let mut stats = StreamWindowStats {
             clipped,
@@ -1082,16 +1161,18 @@ where
                 let byte_len = encode_rgb565_be(&pixel_buf[..pixel_count], dma_b);
                 if dma_in_flight {
                     stats.overlapped_strips += 1;
-                    self.wait_dma_idle()?;
+                    self.wait_dma_idle().map_err(StreamStripError::Sink)?;
                 }
-                self.write_dma_bytes(&dma_b[..byte_len])?
+                self.write_dma_bytes(&dma_b[..byte_len])
+                    .map_err(StreamStripError::Sink)?
             } else {
                 let byte_len = encode_rgb565_be(&pixel_buf[..pixel_count], dma_a);
                 if dma_in_flight {
                     stats.overlapped_strips += 1;
-                    self.wait_dma_idle()?;
+                    self.wait_dma_idle().map_err(StreamStripError::Sink)?;
                 }
-                self.write_dma_bytes(&dma_a[..byte_len])?
+                self.write_dma_bytes(&dma_a[..byte_len])
+                    .map_err(StreamStripError::Sink)?
             };
 
             stats.strips += 1;
@@ -1114,10 +1195,34 @@ where
         }
 
         if dma_in_flight {
-            self.wait_dma_idle()?;
+            self.wait_dma_idle().map_err(StreamStripError::Sink)?;
         }
 
         Ok(stats)
+    }
+
+    /// Streams `rect` inside a single `CASET + RASET + RAMWR` window using a pixel scratch buffer
+    /// and ping-pong byte DMA TX buffers (`dma_a`, `dma_b`) via [`AsyncSpiDma::start_dma_tx`].
+    ///
+    /// While `dma_a` (or `dma_b`) shifts out over SPI DMA, the CPU renders the next strip into
+    /// `pixel_buf` and encodes big-endian bytes into the alternate DMA buffer. Strips smaller than
+    /// [`DMA_MIN_BYTES`] (`<= 64` B) bypass DMA and flush synchronously via `write_blocking`.
+    ///
+    /// For callers that must distinguish an empty clip from an undersized strip buffer, use
+    /// [`Self::try_stream_window_bytes_ping_pong`].
+    pub fn stream_window_bytes_ping_pong(
+        &mut self,
+        rect: IRect,
+        pixel_buf: &mut [Rgb565],
+        dma_a: &mut [u8],
+        dma_b: &mut [u8],
+        render_strip: impl FnMut(IRect, &mut [Rgb565]),
+    ) -> Result<StreamWindowStats, HalError<DMA::Error, PinErr>> {
+        match self.try_stream_window_bytes_ping_pong(rect, pixel_buf, dma_a, dma_b, render_strip) {
+            Ok(stats) => Ok(stats),
+            Err(StreamStripError::InsufficientBudget { .. }) => Ok(StreamWindowStats::default()),
+            Err(StreamStripError::Sink(e)) => Err(e),
+        }
     }
 }
 

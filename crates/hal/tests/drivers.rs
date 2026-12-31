@@ -967,4 +967,232 @@ mod dma {
         assert_eq!(res2, Err(HalError::Bus("spi_init_failed")));
         assert_eq!(*log_err2.borrow(), vec!["sck_high", "step2_err"]);
     }
+
+    #[test]
+    fn st7789_try_stream_ping_pong_distinguishes_empty_and_budget_errors() {
+        use core::convert::Infallible;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use embedded_hal::digital::{ErrorType as PinErrorType, OutputPin};
+        use ravomio_hal::{
+            AsyncSpiDma, St7789Config, St7789Dma, StreamStripError, StreamWindowStats,
+            stream_strips_ping_pong, try_stream_strips_ping_pong,
+        };
+
+        #[derive(Clone, Default)]
+        struct PinState(Rc<RefCell<bool>>);
+        struct DcPin(PinState);
+        impl PinErrorType for DcPin {
+            type Error = Infallible;
+        }
+        impl OutputPin for DcPin {
+            fn set_low(&mut self) -> Result<(), Self::Error> {
+                *self.0.0.borrow_mut() = false;
+                Ok(())
+            }
+            fn set_high(&mut self) -> Result<(), Self::Error> {
+                *self.0.0.borrow_mut() = true;
+                Ok(())
+            }
+        }
+
+        struct MockDmaBus {
+            pin: PinState,
+            cmds: Vec<u8>,
+            pixels_be: Vec<u8>,
+            waits: u32,
+        }
+
+        impl AsyncSpiDma for MockDmaBus {
+            type Error = Infallible;
+
+            fn write_blocking(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+                if *self.pin.0.borrow() {
+                    if self.cmds.last() == Some(&0x2C) {
+                        self.pixels_be.extend_from_slice(bytes);
+                    }
+                } else {
+                    self.cmds.extend_from_slice(bytes);
+                }
+                Ok(())
+            }
+
+            fn start_dma_rgb565_be(&mut self, pixels: &[Rgb565]) -> Result<(), Self::Error> {
+                for &px in pixels {
+                    self.pixels_be.extend_from_slice(&px.to_be_bytes());
+                }
+                Ok(())
+            }
+
+            fn start_dma_tx(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+                self.pixels_be.extend_from_slice(bytes);
+                Ok(())
+            }
+
+            fn wait_dma_idle(&mut self) -> Result<(), Self::Error> {
+                self.waits += 1;
+                Ok(())
+            }
+        }
+
+        let make_driver = || {
+            let pin = PinState::default();
+            let bus = MockDmaBus {
+                pin: pin.clone(),
+                cmds: Vec::new(),
+                pixels_be: Vec::new(),
+                waits: 0,
+            };
+            St7789Dma::without_rst(bus, DcPin(pin), St7789Config::catcat_284x240())
+        };
+
+        let window = IRect::new(0, 0, 284, 2);
+        let fill_pattern = |stripe: IRect, buf: &mut [Rgb565]| {
+            let w = stripe.width() as usize;
+            for (i, px) in buf.iter_mut().enumerate() {
+                let x = stripe.x0 as usize + (i % w);
+                let y = stripe.y0 as usize + (i / w);
+                *px = Rgb565(((y as u16) << 11) | (x as u16));
+            }
+        };
+        let expected_bytes = {
+            let mut out = Vec::with_capacity(284 * 2 * 2);
+            for y in 0..2usize {
+                for x in 0..284usize {
+                    let px = Rgb565(((y as u16) << 11) | (x as u16));
+                    out.extend_from_slice(&px.to_be_bytes());
+                }
+            }
+            out
+        };
+
+        // --- Pixel path ---
+        let mut drv = make_driver();
+        let mut a284 = vec![Rgb565::BLACK; 284];
+        let mut b284 = vec![Rgb565::BLACK; 284];
+        let mut a283 = vec![Rgb565::BLACK; 283];
+        let mut b283 = vec![Rgb565::BLACK; 283];
+
+        // Empty clip is Ok(default) and issues no bus commands.
+        let empty = try_stream_strips_ping_pong(
+            &mut drv,
+            IRect::new(500, 500, 10, 10),
+            &mut a283,
+            &mut b283,
+            fill_pattern,
+        )
+        .unwrap();
+        assert_eq!(empty, StreamWindowStats::default());
+        let (bus, _, _) = drv.into_parts();
+        assert!(bus.cmds.is_empty());
+        assert!(bus.pixels_be.is_empty());
+
+        // Undersized symmetric (283, 283) and unequal (284, 283) fail before issuing commands.
+        let mut drv = make_driver();
+        let mut dirty = true;
+        let err_sym = drv.try_stream_window_ping_pong(window, &mut a283, &mut b283, fill_pattern);
+        assert_eq!(
+            err_sym,
+            Err(StreamStripError::InsufficientBudget {
+                required: 284,
+                available: 283,
+            })
+        );
+        let err_unequal =
+            drv.try_stream_window_ping_pong(window, &mut a284, &mut b283, fill_pattern);
+        assert_eq!(
+            err_unequal,
+            Err(StreamStripError::InsufficientBudget {
+                required: 284,
+                available: 283,
+            })
+        );
+        assert!(dirty, "dirty flag must remain set after budget error");
+
+        // Retrying with sufficient buffers succeeds, clears dirty flag, and sends exact pixels.
+        let stats = drv
+            .try_stream_window_ping_pong(window, &mut a284, &mut b284, fill_pattern)
+            .unwrap();
+        dirty = false;
+        assert!(!dirty);
+        assert_eq!(stats.clipped, window);
+        assert_eq!(stats.strips, 2);
+        assert_eq!(stats.pixels, 284 * 2);
+        let (bus, _, _) = drv.into_parts();
+        assert_eq!(bus.cmds, vec![0x2A, 0x2B, 0x2C]);
+        assert_eq!(bus.pixels_be, expected_bytes);
+
+        // Original API stays backward-compatible (returns Ok(default) without commands).
+        let mut drv = make_driver();
+        let compat = stream_strips_ping_pong(&mut drv, window, &mut a283, &mut b283, fill_pattern)
+            .unwrap();
+        assert_eq!(compat, StreamWindowStats::default());
+        let (bus, _, _) = drv.into_parts();
+        assert!(bus.cmds.is_empty());
+
+        // --- Byte path ---
+        let mut drv = make_driver();
+        let mut px284 = vec![Rgb565::BLACK; 284];
+        let mut px283 = vec![Rgb565::BLACK; 283];
+        let mut dma_a284 = vec![0u8; 284 * 2];
+        let mut dma_b284 = vec![0u8; 284 * 2];
+        let mut dma_b283 = vec![0u8; 283 * 2];
+
+        let empty_b = drv
+            .try_stream_window_bytes_ping_pong(
+                IRect::new(500, 500, 10, 10),
+                &mut px283,
+                &mut dma_a284,
+                &mut dma_b283,
+                fill_pattern,
+            )
+            .unwrap();
+        assert_eq!(empty_b, StreamWindowStats::default());
+
+        let err_b_dma = drv.try_stream_window_bytes_ping_pong(
+            window,
+            &mut px284,
+            &mut dma_a284,
+            &mut dma_b283,
+            fill_pattern,
+        );
+        assert_eq!(
+            err_b_dma,
+            Err(StreamStripError::InsufficientBudget {
+                required: 284,
+                available: 283,
+            })
+        );
+
+        let err_b_px = drv.try_stream_window_bytes_ping_pong(
+            window,
+            &mut px283,
+            &mut dma_a284,
+            &mut dma_b284,
+            fill_pattern,
+        );
+        assert_eq!(
+            err_b_px,
+            Err(StreamStripError::InsufficientBudget {
+                required: 284,
+                available: 283,
+            })
+        );
+
+        let stats_b = drv
+            .try_stream_window_bytes_ping_pong(
+                window,
+                &mut px284,
+                &mut dma_a284,
+                &mut dma_b284,
+                fill_pattern,
+            )
+            .unwrap();
+        assert_eq!(stats_b.clipped, window);
+        assert_eq!(stats_b.strips, 2);
+        assert_eq!(stats_b.pixels, 284 * 2);
+        let (bus, _, _) = drv.into_parts();
+        assert_eq!(bus.cmds, vec![0x2A, 0x2B, 0x2C]);
+        assert_eq!(bus.pixels_be, expected_bytes);
+    }
 }
