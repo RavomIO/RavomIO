@@ -11,6 +11,7 @@
 //! - [`run_window`]: cross-platform Wayland / X11 / Windows / macOS interactive simulator host.
 
 pub mod hot_reload;
+pub mod led_lcd_jitter;
 #[cfg(target_os = "linux")]
 pub mod linux_fb;
 
